@@ -318,7 +318,14 @@
 .tile-expand,.tile-favorite{min-width:30px;padding:3px 5px}
 .camera-recording{font-size:9px;font-weight:750;color:#ffb0ae}
 .camera-matrix .camera-tile:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;border:0;border-radius:0;background:#000}
-.camera-matrix .camera-tile:fullscreen .camera-caption{padding:24px 14px 12px}
+.camera-matrix .camera-tile:fullscreen .camera-caption,
+.camera-matrix .camera-tile.fullscreen-overlay .camera-caption{padding:24px 14px 12px}
+.camera-cell{min-width:0;aspect-ratio:16/9}
+.camera-cell .camera-tile{width:100%;height:100%}
+.camera-matrix .camera-tile.fullscreen-overlay{position:fixed;inset:0;z-index:60;width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;background:#000}
+.camera-tile.zoomable{touch-action:none;overscroll-behavior:contain}
+.camera-tile.zoomable video{pointer-events:none}
+html:has(.fullscreen-overlay),body:has(.fullscreen-overlay){overflow:hidden}
 .camera-monitor .alerts-panel{top:54px}
 .monitor-alert{width:100%;text-align:left;background:transparent;color:inherit;border:0;border-bottom:1px solid #394348}
 @media(max-width:760px){
@@ -393,18 +400,25 @@
 
       <section ref="cameraWall" class="camera-wall" aria-label="Камеры">
         <div v-if="monitorCameras.length" class="camera-matrix" :style="{'--camera-columns':gridSize}">
-          <section v-for="camera in monitorCameras" :key="camera.id" :data-camera-id="camera.id" class="camera-tile" @click="toggleFullscreen($event)">
-            <video :ref="el => setVideoRef(camera.id,el)" autoplay playsinline muted></video>
+          <div v-for="camera in monitorCameras" :key="camera.id" class="camera-cell">
+          <section :data-camera-id="camera.id" class="camera-tile"
+            :class="{zoomable:camera.id===fullscreenCameraId,'fullscreen-overlay':inlineFullscreen && camera.id===fullscreenCameraId}"
+            @click="camera.id!==fullscreenCameraId && toggleFullscreen($event)"
+            @pointerdown="zoomPointerDown" @pointermove="zoomPointerMove"
+            @pointerup="zoomPointerEnd" @pointercancel="zoomPointerEnd" @lostpointercapture="zoomPointerEnd">
+            <video :ref="el => setVideoRef(camera.id,el)" :style="camera.id===fullscreenCameraId?zoomVideoStyle:null" autoplay playsinline muted></video>
             <div v-if="liveErrors[camera.id]" class="tile-error">{{liveErrors[camera.id]}}</div>
             <div class="camera-caption">
               <span class="dot" :class="{off:!camera.running || !camera.stream_ok}" role="img" :aria-label="camera.running && camera.stream_ok?'В сети':'Недоступна'"></span>
               <span class="tile-title" :title="camera.name">{{camera.name}}</span>
               <span v-if="camera.recording" class="camera-recording">● REC</span>
               <button type="button" class="monitor-control tile-favorite" :aria-pressed="isFavorite(camera.id)" :aria-label="isFavorite(camera.id)?'Убрать из избранного':'В избранное'" @click.stop="toggleFavorite(camera.id)">★</button>
+              <button v-if="camera.id===fullscreenCameraId && zoomScale>1" type="button" class="monitor-control" @click.stop="resetVideoZoom">Сбросить масштаб</button>
               <button v-if="camera.id===fullscreenCameraId" type="button" class="monitor-control" :aria-pressed="mainStreamSelected" @click.stop="toggleFullscreenStream">{{mainStreamSelected?'Субпоток':'Основной поток'}}</button>
               <button type="button" class="monitor-control tile-expand" :aria-label="camera.id===fullscreenCameraId?'Свернуть':'На весь экран'" @click.stop="toggleFullscreen($event)">⛶</button>
             </div>
           </section>
+          </div>
         </div>
         <div v-else class="empty-monitor">{{showOnlyFavorites?'В этом разделе нет избранных камер.':'В выбранном разделе нет доступных камер.'}}</div>
       </section>
@@ -514,7 +528,7 @@
 <script>
 const {createApp}=Vue;
 createApp({
-data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:3,gridSyncFrame:null,fullscreenCameraId:'',mainStreamSelected:false,showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
+data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:3,gridSyncFrame:null,fullscreenCameraId:'',inlineFullscreen:false,mainStreamSelected:false,zoomScale:1,zoomX:0,zoomY:0,zoomPointers:new Map(),showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
 methods:{
 async api(url,opt){const r=await fetch(url,opt||{});if(!r.ok){let t=await r.text();throw new Error(t||('HTTP '+r.status));}return r.json()},
 async checkAuth(){try{const d=await this.api('/api/auth/status');this.setupRequired=!!d.setup_required;this.authenticated=!!d.authenticated;this.currentUser=d.user;if(this.authenticated)await this.reload();}catch(e){this.error=e.message}finally{this.ready=true}},
@@ -531,11 +545,61 @@ streamFor(camera){
   return camera.id===this.fullscreenCameraId && this.mainStreamSelected ? 'main' : 'sub';
 },
 fullscreenChanged(){
-  const cameraId=document.fullscreenElement?.dataset.cameraId || '';
+  if(!this.inlineFullscreen)this.setFullscreenCamera(document.fullscreenElement?.dataset.cameraId || '');
+},
+setFullscreenCamera(cameraId){
   if(cameraId===this.fullscreenCameraId)return;
   this.fullscreenCameraId=cameraId;
   this.mainStreamSelected=false;
+  this.resetVideoZoom();
   this.syncGridStreams();
+},
+resetVideoZoom(){
+  this.zoomScale=1;
+  this.zoomX=0;
+  this.zoomY=0;
+  this.zoomPointers.clear();
+},
+zoomPointerDown(event){
+  const tile=event.currentTarget;
+  if(event.pointerType!=='touch' || tile.dataset.cameraId!==this.fullscreenCameraId || event.target.closest('button') || this.zoomPointers.size>=2)return;
+  this.zoomPointers.set(event.pointerId,{x:event.clientX,y:event.clientY});
+  tile.setPointerCapture(event.pointerId);
+},
+zoomPointerMove(event){
+  if(!this.zoomPointers.has(event.pointerId))return;
+  const before=Array.from(this.zoomPointers.values());
+  this.zoomPointers.set(event.pointerId,{x:event.clientX,y:event.clientY});
+  const after=Array.from(this.zoomPointers.values());
+
+  const rect=event.currentTarget.getBoundingClientRect();
+  let scale=this.zoomScale;
+  let x=this.zoomX;
+  let y=this.zoomY;
+  if(after.length===2){
+    const distance=Math.hypot(before[0].x-before[1].x,before[0].y-before[1].y);
+    if(distance===0)return;
+    scale=Math.min(6,Math.max(1,scale*Math.hypot(after[0].x-after[1].x,after[0].y-after[1].y)/distance));
+    const ratio=scale/this.zoomScale;
+    const centerX=rect.left+rect.width/2;
+    const centerY=rect.top+rect.height/2;
+    x=(after[0].x+after[1].x)/2-centerX-ratio*((before[0].x+before[1].x)/2-centerX-x);
+    y=(after[0].y+after[1].y)/2-centerY-ratio*((before[0].y+before[1].y)/2-centerY-y);
+  }else if(scale>1){
+    x+=after[0].x-before[0].x;
+    y+=after[0].y-before[0].y;
+  }
+
+  const video=this.videoRefs[this.fullscreenCameraId];
+  const videoRatio=video?.videoWidth && video.videoHeight?video.videoWidth/video.videoHeight:rect.width/rect.height;
+  const maxX=Math.max(0,(Math.min(rect.width,rect.height*videoRatio)*scale-rect.width)/2);
+  const maxY=Math.max(0,(Math.min(rect.height,rect.width/videoRatio)*scale-rect.height)/2);
+  this.zoomScale=scale;
+  this.zoomX=Math.min(maxX,Math.max(-maxX,x));
+  this.zoomY=Math.min(maxY,Math.max(-maxY,y));
+},
+zoomPointerEnd(event){
+  this.zoomPointers.delete(event.pointerId);
 },
 toggleFullscreenStream(){
   if(!this.fullscreenCameraId)return;
@@ -546,10 +610,25 @@ setVideoRef(id,el){if(el)this.videoRefs[id]=el;else delete this.videoRefs[id]},
 async toggleFullscreen(event){
   const tile=event.currentTarget.closest('.camera-tile');
   if(!tile)return;
-  try{
-    if(document.fullscreenElement){await document.exitFullscreen();}
-    else if(tile.requestFullscreen){await tile.requestFullscreen();}
-  }catch(e){this.error='Не удалось открыть полноэкранный режим: '+e.message}
+  if(this.inlineFullscreen){
+    this.inlineFullscreen=false;
+    this.setFullscreenCamera('');
+    return;
+  }
+  if(document.fullscreenElement){
+    await document.exitFullscreen();
+    return;
+  }
+  if(tile.requestFullscreen && document.fullscreenEnabled){
+    try{
+      await tile.requestFullscreen();
+      return;
+    }catch{
+      // Use an in-page overlay if the browser refuses element fullscreen.
+    }
+  }
+  this.inlineFullscreen=true;
+  this.setFullscreenCamera(tile.dataset.cameraId);
 },
 async openCamera(camera){
   this.selectedSectionId=camera.section_id?String(camera.section_id):'';
@@ -722,6 +801,7 @@ async removeUser(u){if(!confirm('Удалить пользователя «'+u.d
 async saveConfig(){try{this.config.motion_post_seconds=Number(this.config.motion_post_seconds)||0;await this.api('/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({RecordingDir:this.config.recording_dir,MotionPostSeconds:this.config.motion_post_seconds})});alert('Настройки сохранены')}catch(e){this.error=e.message}}
 },
 computed:{
+  zoomVideoStyle(){return {transform:'translate('+this.zoomX+'px,'+this.zoomY+'px) scale('+this.zoomScale+')'}},
   ipCameras(){const source=this.currentUser&&this.currentUser.admin?this.allCameras:this.cameras;return source.filter(c=>c.source_type!=='dvr')},
   availableSections(){
     const counts=new Map();
