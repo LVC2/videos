@@ -1866,26 +1866,62 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 	jsonResponse(w, map[string]any{"storage_mounted": true, "date": date, "items": items})
 }
 
-func (s *Server) cameraWebRTC(w http.ResponseWriter,r *http.Request,id string){
-	camera,ok:=s.findCamera(id);if !ok{http.Error(w,"camera not found",404);return}
-	stream:=strings.ToLower(strings.TrimSpace(r.URL.Query().Get("stream")))
-	if stream==""{stream="sub"}
-	var source string
-	switch stream {
-	case "main":
-		source=id+"_main_h264"
-	case "sub":
-		source=id+"_sub"
-	default:
-		http.Error(w,"stream must be main or sub",http.StatusBadRequest)
+func (s *Server) cameraWebRTC(w http.ResponseWriter, r *http.Request, id string) {
+	if _, ok := s.findCamera(id); !ok {
+		http.Error(w, "camera not found", http.StatusNotFound)
 		return
 	}
-	body,err:=io.ReadAll(io.LimitReader(r.Body,1024*1024));if err!=nil{http.Error(w,err.Error(),400);return}
-	u:=s.cfg.Go2RTC+"/api/webrtc?src="+url.QueryEscape(source)
-	req,err:=http.NewRequestWithContext(r.Context(),http.MethodPost,u,strings.NewReader(string(body)));if err!=nil{http.Error(w,err.Error(),500);return}
-	req.Header.Set("Content-Type","application/sdp")
-	resp,err:=s.http.Do(req);if err!=nil{http.Error(w,err.Error(),502);return};defer resp.Body.Close()
-	if resp.StatusCode<200||resp.StatusCode>=300{data,_:=io.ReadAll(io.LimitReader(resp.Body,4096));http.Error(w,strings.TrimSpace(string(data)),resp.StatusCode);return}
-	w.Header().Set("Content-Type",resp.Header.Get("Content-Type"));if w.Header().Get("Content-Type")==""{w.Header().Set("Content-Type","application/sdp")};w.WriteHeader(resp.StatusCode);_,_=io.Copy(w,resp.Body)
-	_ = camera
+
+	stream := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("stream")))
+	var sources []string
+	switch stream {
+	case "main":
+		sources = []string{id + "_main", id + "_main_h264"}
+	case "", "sub":
+		sources = []string{id + "_sub"}
+	default:
+		http.Error(w, "stream must be main or sub", http.StatusBadRequest)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	for index, source := range sources {
+		u := s.cfg.Go2RTC + "/api/webrtc?src=" + url.QueryEscape(source)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u, strings.NewReader(string(body)))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header.Set("Content-Type", "application/sdp")
+		resp, err := s.http.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			message := strings.TrimSpace(string(data))
+			if index+1 < len(sources) && strings.Contains(message, "codecs not matched") {
+				continue
+			}
+			http.Error(w, message, resp.StatusCode)
+			return
+		}
+
+		defer resp.Body.Close()
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = "application/sdp"
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+		return
+	}
 }
