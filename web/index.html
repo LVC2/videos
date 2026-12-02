@@ -346,14 +346,15 @@
       </div>
       <section class="monitor-stage" @dblclick.self="clearFocus">
         <div class="camera-grid" :class="['grid-'+gridSize, {'focused-grid':!!focusedCameraId}]" :style="monitorGridStyle" v-if="sectionCameras.length">
-          <section v-for="camera in visibleCameras" :key="camera.id" class="camera-tile" :class="{focused:camera.id===focusedCameraId}" @click.stop="focusCamera(camera)" @dblclick.stop="focusCamera(camera)">
+          <section v-for="camera in visibleCameras" :key="camera.id" :data-camera-id="camera.id" class="camera-tile" :class="{focused:camera.id===focusedCameraId}" @click.stop="focusCamera(camera)" @dblclick.stop="focusCamera(camera)">
             <video :ref="el => setVideoRef(camera.id,el)" autoplay playsinline muted></video>
             <div v-if="liveErrors[camera.id]" class="tile-error">{{liveErrors[camera.id]}}</div>
             <div class="tile-top">
               <div class="tile-badge"><span class="dot" :class="{off:!camera.running || !camera.stream_ok}"></span><span class="tile-title">{{camera.name}}</span></div>
               <span class="tile-badge rec-state" :class="camera.recording?'rec-on':'rec-off'">{{camera.recording?'● REC':'○ НЕТ ЗАПИСИ'}}</span>
               <button class="camera-fav" :class="{active:isFavorite(camera.id)}" :title="isFavorite(camera.id)?'Убрать из избранного':'В избранное'" @click.stop="toggleFavorite(camera.id)">★</button>
-              <button v-if="camera.id===focusedCameraId" class="fullscreen-btn" title="На весь экран" @click.stop="toggleFullscreen($event)">⛶</button>
+              <button v-if="camera.id===fullscreenCameraId" type="button" class="btn" :aria-pressed="mainStreamSelected" @click.stop="toggleFullscreenStream">{{mainStreamSelected?'Субпоток':'Основной поток'}}</button>
+              <button v-if="camera.id===focusedCameraId||camera.id===fullscreenCameraId" type="button" class="fullscreen-btn" :title="camera.id===fullscreenCameraId?'Свернуть':'На весь экран'" @click.stop="toggleFullscreen($event)">⛶</button>
             </div>
 
           </section>
@@ -470,7 +471,7 @@
 <script>
 const {createApp}=Vue;
 createApp({
-data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:'all',defaultStream:'sub',showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},focusedCameraId:'',scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
+data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:'all',fullscreenCameraId:'',mainStreamSelected:false,showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},focusedCameraId:'',scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
 methods:{
 async api(url,opt){const r=await fetch(url,opt||{});if(!r.ok){let t=await r.text();throw new Error(t||('HTTP '+r.status));}return r.json()},
 async checkAuth(){try{const d=await this.api('/api/auth/status');this.setupRequired=!!d.setup_required;this.authenticated=!!d.authenticated;this.currentUser=d.user;if(this.authenticated)await this.reload();}catch(e){this.error=e.message}finally{this.ready=true}},
@@ -483,7 +484,21 @@ roleName(r){return r==='admin'?'Администратор':r==='operator'?'Оп
 loadFavorites(){try{const v=JSON.parse(localStorage.getItem('video-core-favorites')||'[]');this.favorites=Array.isArray(v)?v.map(String):[]}catch(e){this.favorites=[]}},
 isFavorite(id){return this.favorites.includes(String(id))},
 toggleFavorite(id){const key=String(id);if(this.isFavorite(key))this.favorites=this.favorites.filter(v=>v!==key);else this.favorites=[...this.favorites,key];localStorage.setItem('video-core-favorites',JSON.stringify(this.favorites));if(this.showOnlyFavorites)this.syncGridStreams()},
-streamFor(){return 'sub'},
+streamFor(camera){
+  return camera.id===this.fullscreenCameraId && this.mainStreamSelected ? 'main' : 'sub';
+},
+fullscreenChanged(){
+  const cameraId=document.fullscreenElement?.dataset.cameraId || '';
+  if(cameraId===this.fullscreenCameraId)return;
+  this.fullscreenCameraId=cameraId;
+  this.mainStreamSelected=false;
+  this.syncGridStreams();
+},
+toggleFullscreenStream(){
+  if(!this.fullscreenCameraId)return;
+  this.mainStreamSelected=!this.mainStreamSelected;
+  this.syncGridStreams();
+},
 setVideoRef(id,el){if(el)this.videoRefs[id]=el;else delete this.videoRefs[id]},
 focusCamera(camera){
   this.focusedCameraId=camera.id;
@@ -514,10 +529,16 @@ async connectStream(camera,stream){
   const video=this.videoRefs[camera.id];
   if(!video)return;
   this.liveErrors[camera.id]='Подключение '+(stream==='main'?'MAIN':'SUB')+'…';
+  let pc;
   try{
-    const pc=new RTCPeerConnection();
+    pc=new RTCPeerConnection();
     this.streamPCs[camera.id]=pc;
-    pc.ontrack=e=>{if(this.videoRefs[camera.id])this.videoRefs[camera.id].srcObject=e.streams[0]};
+    this.cameraStreams[camera.id]=stream;
+    pc.ontrack=e=>{
+      if(this.streamPCs[camera.id]===pc && this.videoRefs[camera.id]){
+        this.videoRefs[camera.id].srcObject=e.streams[0];
+      }
+    };
     pc.onconnectionstatechange=()=>{
       if(['failed','disconnected'].includes(pc.connectionState)&&this.streamPCs[camera.id]===pc){
         this.liveErrors[camera.id]='Поток '+(stream==='main'?'MAIN':'SUB')+' недоступен';
@@ -535,14 +556,16 @@ async connectStream(camera,stream){
         pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete'){clearTimeout(timer);resolve()}};
       });
     }
+    if(this.streamPCs[camera.id]!==pc)return;
     const answer=await fetch('/api/cameras/'+encodeURIComponent(camera.id)+'/webrtc?stream='+encodeURIComponent(stream),{
       method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp
     });
     if(!answer.ok)throw new Error((await answer.text())||('HTTP '+answer.status));
-    await pc.setRemoteDescription({type:'answer',sdp:await answer.text()});
-    if(this.streamPCs[camera.id]!==pc)pc.close();
+    const sdp=await answer.text();
+    if(this.streamPCs[camera.id]===pc)await pc.setRemoteDescription({type:'answer',sdp});
   }catch(e){
-    if(this.streamPCs[camera.id])delete this.streamPCs[camera.id];
+    if(pc && this.streamPCs[camera.id]!==pc)return;
+    this.closeStream(camera.id);
     const message=String(e&&e.message||e||'Неизвестная ошибка').replace(/^Error:\s*/,'').trim();
     this.liveErrors[camera.id]='Ошибка подключения '+(stream==='main'?'MAIN':'SUB')+': '+(message||'неизвестная ошибка');
   }
@@ -550,19 +573,20 @@ async connectStream(camera,stream){
 closeStream(id){
   const pc=this.streamPCs[id];
   if(pc){pc.ontrack=null;pc.close();delete this.streamPCs[id]}
+  delete this.cameraStreams[id];
   const video=this.videoRefs[id];
   if(video)video.srcObject=null;
 },
 async syncGridStreams(){
+  await this.$nextTick();
   if(this.tab!=='live'){this.closeAllStreams();return}
-  const visible=this.visibleCameras.slice();
+  const visible=this.visibleCameras;
   const visibleIds=new Set(visible.map(c=>c.id));
   for(const id of Object.keys(this.streamPCs))if(!visibleIds.has(id))this.closeStream(id);
-  await this.$nextTick();
   const pending=visible
     .filter(camera=>{
       const pc=this.streamPCs[camera.id];
-      return !pc||pc.connectionState==='failed'||pc.connectionState==='closed';
+      return !pc||this.cameraStreams[camera.id]!==this.streamFor(camera)||pc.connectionState==='failed'||pc.connectionState==='closed';
     })
     .map(camera=>this.connectStream(camera,this.streamFor(camera)));
   await Promise.allSettled(pending);
@@ -570,8 +594,6 @@ async syncGridStreams(){
 closeAllStreams(){for(const id of Object.keys(this.streamPCs))this.closeStream(id)},
 setGridSize(n){this.focusedCameraId='';this.gridSize=n;this.syncGridStreams()},
 sectionChanged(){this.focusedCameraId='';this.syncGridStreams()},
-setDefaultStream(){this.defaultStream='sub';this.syncGridStreams()},
-setCameraStream(camera){this.connectStream(camera,'sub')},
 scopeName(s){return s==='all_cameras'?'Все камеры':s==='section'?'Раздел':s==='none'?'Нет доступа':'Отдельные камеры'},
 emptyCamera(){return{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0}},
 openDvrChannels(d){this.dvrChannelsId=d.id;this.dvrChannelsName=d.name;this.dvrChannels=[];this.dvrChannelsBusy=true;this.api('/api/dvrs/'+d.id+'/channels').then(v=>this.dvrChannels=v||[]).catch(e=>this.error='Не удалось загрузить каналы: '+e.message).finally(()=>this.dvrChannelsBusy=false)},
@@ -720,10 +742,14 @@ computed:{
 },
 mounted(){
   this.loadFavorites();
+  document.addEventListener('fullscreenchange',this.fullscreenChanged);
   window.addEventListener('keydown',e=>{if(e.key==='Escape'&&this.focusedCameraId&&!document.fullscreenElement)this.clearFocus()});
   this.checkAuth().then(()=>this.$nextTick(()=>this.syncGridStreams()));
   setInterval(()=>{if(this.authenticated)this.reload()},15000);
   setInterval(()=>{if(this.authenticated&&this.tab==='live')this.syncGridStreams()},15000);
+},
+beforeUnmount(){
+  document.removeEventListener('fullscreenchange',this.fullscreenChanged);
 },
 watch:{
   tab(){this.$nextTick(()=>this.syncGridStreams())},
