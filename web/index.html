@@ -305,8 +305,6 @@
 .monitor-control:disabled{opacity:.45;cursor:default}
 .monitor-control:focus-visible,.camera-controls select:focus-visible{outline:2px solid #7ce2c7;outline-offset:2px}
 .grid-picker{margin-left:auto;display:flex;gap:3px}
-.camera-pagination{display:flex;align-items:center;gap:7px;font-variant-numeric:tabular-nums;color:#d0d9da;white-space:nowrap}
-.camera-pagination button{min-width:34px;font-size:16px}
 .camera-wall{flex:1;min-height:0;position:relative;overflow:auto;scrollbar-gutter:stable}
 .camera-matrix{display:grid;grid-template-columns:repeat(var(--camera-columns),minmax(0,1fr));align-content:start;gap:7px;padding:7px}
 .camera-matrix .camera-tile{aspect-ratio:16/9;border-radius:4px;border-color:#3a4448;background:#101416;box-shadow:none}
@@ -383,24 +381,19 @@
     <main v-if="tab==='live'" class="monitor-root camera-monitor">
       <div class="camera-controls">
         <label for="monitor-section">Раздел</label>
-        <select id="monitor-section" v-model="selectedSectionId" @change="cameraPage=1">
+        <select id="monitor-section" v-model="selectedSectionId">
           <option value="">Все разделы</option>
           <option v-for="section in availableSections" :key="section.id" :value="String(section.id)">{{section.name}} ({{section.count}})</option>
         </select>
-        <button type="button" class="monitor-control favorite-filter" :aria-pressed="showOnlyFavorites" @click="showOnlyFavorites=!showOnlyFavorites; cameraPage=1">★ Избранное</button>
+        <button type="button" class="monitor-control favorite-filter" :aria-pressed="showOnlyFavorites" @click="showOnlyFavorites=!showOnlyFavorites">★ Избранное</button>
         <div class="grid-picker" role="group" aria-label="Размер сетки">
           <button v-for="size in [2,3,4]" :key="size" type="button" class="monitor-control" :aria-pressed="gridSize===size" @click="setGridSize(size)">{{size}}×{{size}}</button>
         </div>
-        <div v-if="pageCount>1" class="camera-pagination" role="group" aria-label="Страницы камер">
-          <button type="button" class="monitor-control" aria-label="Предыдущая страница" :disabled="currentPage===1" @click="cameraPage=currentPage-1">‹</button>
-          <span aria-live="polite">{{currentPage}} / {{pageCount}}</span>
-          <button type="button" class="monitor-control" aria-label="Следующая страница" :disabled="currentPage===pageCount" @click="cameraPage=currentPage+1">›</button>
-        </div>
       </div>
 
-      <section class="camera-wall" aria-label="Камеры">
-        <div v-if="visibleCameras.length" class="camera-matrix" :style="{'--camera-columns':gridSize}">
-          <section v-for="camera in visibleCameras" :key="camera.id" :data-camera-id="camera.id" class="camera-tile" @click="toggleFullscreen($event)">
+      <section ref="cameraWall" class="camera-wall" aria-label="Камеры">
+        <div v-if="monitorCameras.length" class="camera-matrix" :style="{'--camera-columns':gridSize}">
+          <section v-for="camera in monitorCameras" :key="camera.id" :data-camera-id="camera.id" class="camera-tile" @click="toggleFullscreen($event)">
             <video :ref="el => setVideoRef(camera.id,el)" autoplay playsinline muted></video>
             <div v-if="liveErrors[camera.id]" class="tile-error">{{liveErrors[camera.id]}}</div>
             <div class="camera-caption">
@@ -521,7 +514,7 @@
 <script>
 const {createApp}=Vue;
 createApp({
-data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:3,cameraPage:1,fullscreenCameraId:'',mainStreamSelected:false,showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
+data(){return{ready:false,authenticated:false,setupRequired:false,currentUser:null,login:{username:'',password:'',displayName:''},error:'',tab:'live',cameras:[],allCameras:[],sections:[],users:[],dvrs:[],dvrChannels:[],dvrChannelsId:0,dvrChannelsName:'',dvrChannelsBusy:false,selectedSectionId:'',gridSize:3,gridSyncFrame:null,fullscreenCameraId:'',mainStreamSelected:false,showOnlyFavorites:false,favorites:[],alertsOpen:false,archiveCameraId:'',archiveDate:new Date().toISOString().slice(0,10),archiveSegments:[],archiveSelectedUrl:'',archiveBusy:false,archiveError:'',cameraStreams:{},videoRefs:{},streamPCs:{},liveErrors:{},scanOpen:false,scanCIDR:'10.120.10.0/24',scanBusy:false,scanResults:[],modal:false,editing:false,editingId:'',form:{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0},dvrModal:false,dvrEditing:false,dvrEditingId:0,dvrForm:{name:'',ip:'',username:'admin',password:'',section_id:'',channels:16,enabled:true,autostart:true,sort_order:0},sectionModal:false,sectionEditing:false,sectionForm:{id:null,name:'',sort_order:0},userModal:false,userEditing:false,userEditingId:0,userForm:{username:'',displayName:'',password:'',role:'viewer',scope:'selected',sectionIDs:[],cameraIDs:[],active:true},config:{recording_dir:'',motion_post_seconds:10}}},
 methods:{
 async api(url,opt){const r=await fetch(url,opt||{});if(!r.ok){let t=await r.text();throw new Error(t||('HTTP '+r.status));}return r.json()},
 async checkAuth(){try{const d=await this.api('/api/auth/status');this.setupRequired=!!d.setup_required;this.authenticated=!!d.authenticated;this.currentUser=d.user;if(this.authenticated)await this.reload();}catch(e){this.error=e.message}finally{this.ready=true}},
@@ -561,12 +554,13 @@ async toggleFullscreen(event){
 async openCamera(camera){
   this.selectedSectionId=camera.section_id?String(camera.section_id):'';
   this.showOnlyFavorites=false;
-  const index=this.filteredCameras.findIndex(item=>item.id===camera.id);
-  this.cameraPage=index<0?1:Math.floor(index/this.pageSize)+1;
   this.alertsOpen=false;
   await this.$nextTick();
-  const tile=Array.from(this.$el.querySelectorAll('[data-camera-id]')).find(item=>item.dataset.cameraId===camera.id);
-  if(tile)tile.querySelector('.tile-expand').focus();
+  const tile=this.videoRefs[camera.id]?.closest('.camera-tile');
+  if(tile){
+    tile.scrollIntoView({block:'nearest'});
+    tile.querySelector('.tile-expand').focus({preventScroll:true});
+  }
 },
 formatBytes(n){const v=Number(n)||0;if(v<1024)return v+' Б';if(v<1024*1024)return (v/1024).toFixed(0)+' КБ';if(v<1024*1024*1024)return (v/1024/1024).toFixed(1)+' МБ';return (v/1024/1024/1024).toFixed(2)+' ГБ'},
 async loadArchive(){if(!this.archiveCameraId)return;try{this.archiveBusy=true;this.archiveError='';this.archiveSelectedUrl='';const d=await this.api('/api/cameras/'+encodeURIComponent(this.archiveCameraId)+'/archive?date='+encodeURIComponent(this.archiveDate));this.archiveSegments=d.items||[];if(d.storage_mounted===false)this.archiveError=d.error||'Архивное хранилище не подключено';}catch(e){this.archiveSegments=[];this.archiveError=e.message}finally{this.archiveBusy=false}},
@@ -627,10 +621,28 @@ closeStream(id){
   const video=this.videoRefs[id];
   if(video)video.srcObject=null;
 },
+scheduleGridSync(){
+  if(this.tab!=='live'||this.gridSyncFrame!==null)return;
+  this.gridSyncFrame=requestAnimationFrame(()=>{
+    this.gridSyncFrame=null;
+    this.syncGridStreams();
+  });
+},
 async syncGridStreams(){
   await this.$nextTick();
-  if(this.tab!=='live'){this.closeAllStreams();return}
-  const visible=this.visibleCameras;
+  const wall=this.$refs.cameraWall;
+  if(!wall){this.closeAllStreams();return}
+  const bounds=wall.getBoundingClientRect();
+  const preload=240;
+  const top=Math.max(0,bounds.top)-preload;
+  const bottom=Math.min(window.innerHeight,bounds.bottom)+preload;
+  const visible=this.monitorCameras.filter(camera=>{
+    const tile=this.videoRefs[camera.id]?.closest('.camera-tile');
+    if(!tile)return false;
+    if(camera.id===this.fullscreenCameraId)return true;
+    const rect=tile.getBoundingClientRect();
+    return rect.bottom>top && rect.top<bottom;
+  });
   const visibleIds=new Set(visible.map(c=>c.id));
   for(const id of Object.keys(this.streamPCs))if(!visibleIds.has(id))this.closeStream(id);
   const pending=visible
@@ -642,7 +654,7 @@ async syncGridStreams(){
   await Promise.allSettled(pending);
 },
 closeAllStreams(){for(const id of Object.keys(this.streamPCs))this.closeStream(id)},
-setGridSize(size){this.gridSize=size;this.cameraPage=1},
+setGridSize(size){this.gridSize=size;this.syncGridStreams()},
 scopeName(s){return s==='all_cameras'?'Все камеры':s==='section'?'Раздел':s==='none'?'Нет доступа':'Отдельные камеры'},
 emptyCamera(){return{ip:'',username:'',password:'',enabled:true,autostart:true,section_id:'',sort_order:0}},
 openDvrChannels(d){this.dvrChannelsId=d.id;this.dvrChannelsName=d.name;this.dvrChannels=[];this.dvrChannelsBusy=true;this.api('/api/dvrs/'+d.id+'/channels').then(v=>this.dvrChannels=v||[]).catch(e=>this.error='Не удалось загрузить каналы: '+e.message).finally(()=>this.dvrChannelsBusy=false)},
@@ -737,15 +749,8 @@ computed:{
     if(!this.selectedSectionId)return active;
     return active.filter(c=>String(c.section_id||'')===String(this.selectedSectionId));
   },
-  filteredCameras(){
+  monitorCameras(){
     return this.showOnlyFavorites?this.sectionCameras.filter(camera=>this.isFavorite(camera.id)):this.sectionCameras;
-  },
-  pageSize(){return this.gridSize**2},
-  pageCount(){return Math.max(1,Math.ceil(this.filteredCameras.length/this.pageSize))},
-  currentPage(){return Math.min(this.cameraPage,this.pageCount)},
-  visibleCameras(){
-    const start=(this.currentPage-1)*this.pageSize;
-    return this.filteredCameras.slice(start,start+this.pageSize);
   },
   onlineCount(){return this.sectionCameras.filter(c=>c.running&&c.stream_ok).length},
   recordingCount(){return this.sectionCameras.filter(c=>c.recording).length},
@@ -770,17 +775,21 @@ computed:{
 mounted(){
   this.loadFavorites();
   document.addEventListener('fullscreenchange',this.fullscreenChanged);
+  window.addEventListener('scroll',this.scheduleGridSync,{capture:true,passive:true});
+  window.addEventListener('resize',this.scheduleGridSync);
   this.checkAuth().then(()=>this.$nextTick(()=>this.syncGridStreams()));
   setInterval(()=>{if(this.authenticated)this.reload()},15000);
   setInterval(()=>{if(this.authenticated&&this.tab==='live')this.syncGridStreams()},15000);
 },
 beforeUnmount(){
   document.removeEventListener('fullscreenchange',this.fullscreenChanged);
+  window.removeEventListener('scroll',this.scheduleGridSync,true);
+  window.removeEventListener('resize',this.scheduleGridSync);
+  if(this.gridSyncFrame!==null)cancelAnimationFrame(this.gridSyncFrame);
 },
 watch:{
   tab(){this.$nextTick(()=>this.syncGridStreams())},
-  pageCount(count){if(this.cameraPage>count)this.cameraPage=count},
-  visibleCameras(){if(this.tab==='live')this.syncGridStreams()}
+  monitorCameras(){if(this.tab==='live')this.syncGridStreams()}
 }
 }).mount('#app');
 </script>
