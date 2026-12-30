@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 )
@@ -12,13 +11,11 @@ import (
 func newLifecycleTestServer(t *testing.T) (*Server, func()) {
 	t.Helper()
 
-	var requests sync.WaitGroup
 	go2rtc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/streams" || r.Method != http.MethodPatch {
 			http.Error(w, "unexpected go2rtc request", http.StatusNotFound)
 			return
 		}
-		requests.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	cameraHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +37,6 @@ func newLifecycleTestServer(t *testing.T) (*Server, func()) {
 		cameraHTTP.Close()
 		go2rtc.Close()
 	}
-	_ = requests
 	return s, cleanup
 }
 
@@ -48,7 +44,7 @@ func lifecycleTestCamera(id string) Camera {
 	return Camera{
 		ID: id,
 		Name: "Test camera",
-		IP: "127.0.0.1:1",
+		IP: cameraHTTP.Listener.Addr().String(),
 		RTSP: "rtsp://127.0.0.1:554/Streaming/Channels/101",
 		Enabled: true,
 		SourceType: "ip",
