@@ -2,28 +2,28 @@ package main
 
 import (
 	"context"
-	"errors"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
-	"net/http"
 	"mime"
 	"mime/multipart"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"path/filepath"
-	"strings"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,23 +32,27 @@ import (
 )
 
 type Camera struct {
-	DBID        int64
-	ID          string
-	Name        string
-	IP          string
-	Username    string
-	Password    string
-	RTSP        string
-	SubRTSP     string
-	Enabled     bool
-	Autostart   bool
-	SourceType  string
-	DVRDeviceID sql.NullInt64
-	DVRChannel  int
-	DVRName     string
-	SectionID   sql.NullInt64
-	SectionName string
-	SortOrder   int
+	DBID               int64
+	ID                 string
+	Name               string
+	IP                 string
+	Username           string
+	Password           string
+	RTSP               string
+	SubRTSP            string
+	Enabled            bool
+	Autostart          bool
+	SourceType         string
+	DVRDeviceID        sql.NullInt64
+	DVRChannel         int
+	DVRName            string
+	SectionID          sql.NullInt64
+	SectionName        string
+	SortOrder          int
+	RecordingMode      RecordingMode
+	MotionPostSeconds  sql.NullInt64
+	ScheduleTimezone   string
+	RecordingIntervals []RecordingInterval
 }
 
 type Config struct {
@@ -63,25 +67,41 @@ type Config struct {
 }
 
 type cameraRuntime struct {
+	Cancel            context.CancelFunc
+	Started           time.Time
+	RecordCancel      context.CancelFunc
+	StopTimer         *time.Timer
+	Recording         bool
+	RecordingFile     string
+	LastRecordAttempt time.Time
+	StreamOK          bool
+	StreamError       string
+	LastFrame         time.Time
+}
+
+type motionRuntime struct {
+	StopTimer         *time.Timer
+	Active            bool
+	MotionUntil       time.Time
+	LastRecordAttempt time.Time
+}
+
+type recordingRuntime struct {
 	Cancel        context.CancelFunc
-	Started       time.Time
-	RecordCancel  context.CancelFunc
-	StopTimer     *time.Timer
 	Recording     bool
 	RecordingFile string
-	LastRecordAttempt time.Time
-	StreamOK      bool
-	StreamError   string
-	LastFrame     time.Time
+	Generation    uint64
 }
 
 type Server struct {
-	cfg       Config
-	db        *sql.DB
-	cameras   []Camera
-	runtimes  map[string]*cameraRuntime
-	mu        sync.RWMutex
-	http      *http.Client
+	cfg               Config
+	db                *sql.DB
+	cameras           []Camera
+	runtimes          map[string]*cameraRuntime
+	motionRuntimes    map[string]*motionRuntime
+	recordingRuntimes map[string]*recordingRuntime
+	mu                sync.RWMutex
+	http              *http.Client
 }
 
 func main() {
@@ -142,11 +162,13 @@ func main() {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		db:       db,
-		cameras:  cameras,
-		runtimes: map[string]*cameraRuntime{},
-		http:     &http.Client{Timeout: 15 * time.Second},
+		cfg:               cfg,
+		db:                db,
+		cameras:           cameras,
+		runtimes:          map[string]*cameraRuntime{},
+		motionRuntimes:    map[string]*motionRuntime{},
+		recordingRuntimes: map[string]*recordingRuntime{},
+		http:              &http.Client{Timeout: 15 * time.Second},
 	}
 
 	mux := http.NewServeMux()
@@ -166,8 +188,14 @@ func main() {
 	mux.HandleFunc("/api/scan", s.scanAPI)
 	mux.HandleFunc("/api/cameras/", s.cameraAction)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" { http.FileServer(http.Dir("./web")).ServeHTTP(w, r); return }
-		if _, ok := s.currentUser(r); !ok { http.ServeFile(w, r, "./web/index.html"); return }
+		if r.URL.Path != "/" {
+			http.FileServer(http.Dir("./web")).ServeHTTP(w, r)
+			return
+		}
+		if _, ok := s.currentUser(r); !ok {
+			http.ServeFile(w, r, "./web/index.html")
+			return
+		}
 		http.FileServer(http.Dir("./web")).ServeHTTP(w, r)
 	})
 
@@ -213,7 +241,9 @@ func loadCameras(db *sql.DB) ([]Camera, error) {
 		ORDER BY c.sort_order, c.id`
 
 	rows, err := db.Query(query)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 
 	var cameras []Camera
@@ -258,7 +288,9 @@ func loadCameras(db *sql.DB) ([]Camera, error) {
 			SectionID: sectionID, SectionName: sectionName, SortOrder: sortOrder,
 		})
 	}
-	if err := rows.Err(); err != nil { return nil, err }
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	log.Printf("loaded %d cameras from MariaDB", len(cameras))
 	return cameras, nil
 }
@@ -292,7 +324,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonResponse(w, map[string]any{
 		"status": status,
-		"time": time.Now().UTC(),
+		"time":   time.Now().UTC(),
 	})
 }
 
@@ -303,7 +335,7 @@ type cameraPayload struct {
 	Enabled   *bool  `json:"enabled"`
 	Autostart *bool  `json:"autostart"`
 	SectionID *int64 `json:"section_id"`
-	SortOrder *int    `json:"sort_order"`
+	SortOrder *int   `json:"sort_order"`
 }
 
 type dvrPayload struct {
@@ -312,10 +344,10 @@ type dvrPayload struct {
 	Username  string `json:"username"`
 	Password  string `json:"password"`
 	Enabled   *bool  `json:"enabled"`
-	Autostart *bool `json:"autostart"`
+	Autostart *bool  `json:"autostart"`
 	SectionID *int64 `json:"section_id"`
-	SortOrder *int    `json:"sort_order"`
-	Channels  *int    `json:"channels"`
+	SortOrder *int   `json:"sort_order"`
+	Channels  *int   `json:"channels"`
 }
 
 type sectionPayload struct {
@@ -324,7 +356,10 @@ type sectionPayload struct {
 }
 
 func (s *Server) listSections(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
 
 	query := "SELECT s.id, s.name, s.sort_order FROM sections s WHERE s.is_active=1"
 	args := []any{}
@@ -335,27 +370,42 @@ func (s *Server) listSections(w http.ResponseWriter, r *http.Request) {
 	query += " ORDER BY s.sort_order, s.id"
 
 	rows, err := s.db.Query(query, args...)
-	if err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	defer rows.Close()
 
 	type item struct {
-		ID int64 `json:"id"`
-		Name string `json:"name"`
-		SortOrder int `json:"sort_order"`
+		ID        int64  `json:"id"`
+		Name      string `json:"name"`
+		SortOrder int    `json:"sort_order"`
 	}
 	out := make([]item, 0)
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.ID, &it.Name, &it.SortOrder); err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+		if err := rows.Scan(&it.ID, &it.Name, &it.SortOrder); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		out = append(out, it)
 	}
-	if err := rows.Err(); err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+	if err := rows.Err(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	jsonResponse(w, out)
 }
 
 func (s *Server) sectionsAPI(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
-	if r.Method != http.MethodGet && !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodGet && !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.listSections(w, r)
@@ -367,7 +417,14 @@ func (s *Server) sectionsAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createSection(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }; if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	var p sectionPayload
 	if err := decodeJSON(r, &p); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -390,7 +447,14 @@ func (s *Server) createSection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sectionAction(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }; if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	idText := strings.TrimPrefix(r.URL.Path, "/api/sections/")
 	if idText == "" || strings.Contains(idText, "/") {
 		http.Error(w, "invalid section id", http.StatusBadRequest)
@@ -444,8 +508,14 @@ func (s *Server) sectionAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dvrsAPI(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
-	if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.listDVRs(w, r)
@@ -461,156 +531,352 @@ func (s *Server) listDVRs(w http.ResponseWriter, r *http.Request) {
 		FROM dvr_devices d
 		LEFT JOIN sections s ON s.id=d.section_id
 		ORDER BY d.sort_order,d.id`)
-	if err != nil { http.Error(w, err.Error(), 500); return }
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
 	defer rows.Close()
 	type item struct {
-		ID int64 `json:"id"`
-		Name string `json:"name"`
-		IP string `json:"ip"`
-		Username string `json:"username"`
-		Enabled bool `json:"enabled"`
-		SortOrder int `json:"sort_order"`
-		SectionID *int64 `json:"section_id,omitempty"`
+		ID          int64  `json:"id"`
+		Name        string `json:"name"`
+		IP          string `json:"ip"`
+		Username    string `json:"username"`
+		Enabled     bool   `json:"enabled"`
+		SortOrder   int    `json:"sort_order"`
+		SectionID   *int64 `json:"section_id,omitempty"`
 		SectionName string `json:"section_name,omitempty"`
-		Channels int `json:"channels"`
+		Channels    int    `json:"channels"`
 	}
-	out:=make([]item,0)
-	for rows.Next(){
-		var it item; var sid sql.NullInt64
-		if err:=rows.Scan(&it.ID,&it.Name,&it.IP,&it.Username,&it.Enabled,&it.SortOrder,&sid,&it.SectionName,&it.Channels);err!=nil{http.Error(w,err.Error(),500);return}
-		if sid.Valid{v:=sid.Int64;it.SectionID=&v}
-		out=append(out,it)
+	out := make([]item, 0)
+	for rows.Next() {
+		var it item
+		var sid sql.NullInt64
+		if err := rows.Scan(&it.ID, &it.Name, &it.IP, &it.Username, &it.Enabled, &it.SortOrder, &sid, &it.SectionName, &it.Channels); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if sid.Valid {
+			v := sid.Int64
+			it.SectionID = &v
+		}
+		out = append(out, it)
 	}
-	if err:=rows.Err();err!=nil{http.Error(w,err.Error(),500);return}
-	jsonResponse(w,out)
+	if err := rows.Err(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	jsonResponse(w, out)
 }
 
 func (s *Server) createDVR(w http.ResponseWriter, r *http.Request) {
 	var p dvrPayload
-	if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return}
-	p.Name=strings.TrimSpace(p.Name);p.IP=strings.TrimSpace(p.IP);p.Username=strings.TrimSpace(p.Username)
-	if p.Name==""{http.Error(w,"name is required",400);return}
-	if net.ParseIP(p.IP)==nil||p.Username==""||p.Password==""{http.Error(w,"ip, username and password are required",400);return}
-	channels:=16;if p.Channels!=nil&&*p.Channels>0{channels=*p.Channels};if channels>32{channels=32}
-	enabled,autostart,sortOrder:=payloadDefaults(cameraPayload{Enabled:p.Enabled,Autostart:p.Autostart,SortOrder:p.SortOrder})
-	var sectionID any;if p.SectionID!=nil&&*p.SectionID>0{sectionID=*p.SectionID}
-
-	tx,err:=s.db.Begin();if err!=nil{http.Error(w,err.Error(),500);return};defer tx.Rollback()
-	res,err:=tx.Exec("INSERT INTO dvr_devices (section_id,name,ip,username,password,enabled,sort_order,channel_count) VALUES (?,?,?,?,?,?,?,?)",sectionID,p.Name,p.IP,p.Username,p.Password,enabled,sortOrder,channels);if err!=nil{http.Error(w,err.Error(),409);return}
-	dvrID,err:=res.LastInsertId();if err!=nil{http.Error(w,err.Error(),500);return}
-	for ch:=1;ch<=channels;ch++{
-		slug:=fmt.Sprintf("dvr-%d-ch-%02d",dvrID,ch)
-		camName:=fmt.Sprintf("%s / CH%02d",p.Name,ch)
-		mainRTSP:=fmt.Sprintf("rtsp://%s:554/Streaming/Channels/%d",p.IP,ch*100+1)
-		if _,err:=tx.Exec("INSERT INTO cameras (section_id,slug,name,rtsp_url,enabled,autostart,sort_order,source_type,dvr_device_id,dvr_channel) VALUES (?,?,?,?,?,?,?,?,?,?)",sectionID,slug,camName,mainRTSP,enabled,autostart,sortOrder+ch-1,"dvr",dvrID,ch);err!=nil{http.Error(w,err.Error(),409);return}
+	if err := decodeJSON(r, &p); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
 	}
-	if err:=tx.Commit();err!=nil{http.Error(w,err.Error(),500);return}
-	if err:=s.reloadCameras();err!=nil{http.Error(w,err.Error(),500);return}
-	if enabled&&autostart{
-		for ch:=1;ch<=channels;ch++{
-			slug:=fmt.Sprintf("dvr-%d-ch-%02d",dvrID,ch)
-			if cam,ok:=s.findCamera(slug);ok{
-				if err:=s.start(cam);err!=nil{log.Printf("DVR channel %s autostart failed: %v",slug,err)}
+	p.Name = strings.TrimSpace(p.Name)
+	p.IP = strings.TrimSpace(p.IP)
+	p.Username = strings.TrimSpace(p.Username)
+	if p.Name == "" {
+		http.Error(w, "name is required", 400)
+		return
+	}
+	if net.ParseIP(p.IP) == nil || p.Username == "" || p.Password == "" {
+		http.Error(w, "ip, username and password are required", 400)
+		return
+	}
+	channels := 16
+	if p.Channels != nil && *p.Channels > 0 {
+		channels = *p.Channels
+	}
+	if channels > 32 {
+		channels = 32
+	}
+	enabled, autostart, sortOrder := payloadDefaults(cameraPayload{Enabled: p.Enabled, Autostart: p.Autostart, SortOrder: p.SortOrder})
+	var sectionID any
+	if p.SectionID != nil && *p.SectionID > 0 {
+		sectionID = *p.SectionID
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec("INSERT INTO dvr_devices (section_id,name,ip,username,password,enabled,sort_order,channel_count) VALUES (?,?,?,?,?,?,?,?)", sectionID, p.Name, p.IP, p.Username, p.Password, enabled, sortOrder, channels)
+	if err != nil {
+		http.Error(w, err.Error(), 409)
+		return
+	}
+	dvrID, err := res.LastInsertId()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	for ch := 1; ch <= channels; ch++ {
+		slug := fmt.Sprintf("dvr-%d-ch-%02d", dvrID, ch)
+		camName := fmt.Sprintf("%s / CH%02d", p.Name, ch)
+		mainRTSP := fmt.Sprintf("rtsp://%s:554/Streaming/Channels/%d", p.IP, ch*100+1)
+		if _, err := tx.Exec("INSERT INTO cameras (section_id,slug,name,rtsp_url,enabled,autostart,sort_order,source_type,dvr_device_id,dvr_channel) VALUES (?,?,?,?,?,?,?,?,?,?)", sectionID, slug, camName, mainRTSP, enabled, autostart, sortOrder+ch-1, "dvr", dvrID, ch); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if err := s.reloadCameras(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if enabled && autostart {
+		for ch := 1; ch <= channels; ch++ {
+			slug := fmt.Sprintf("dvr-%d-ch-%02d", dvrID, ch)
+			if cam, ok := s.findCamera(slug); ok {
+				if err := s.start(cam); err != nil {
+					log.Printf("DVR channel %s autostart failed: %v", slug, err)
+				}
 			}
 		}
 	}
-	jsonResponse(w,map[string]any{"status":"ok","id":dvrID,"channels":channels})
+	jsonResponse(w, map[string]any{"status": "ok", "id": dvrID, "channels": channels})
 }
 
 func (s *Server) dvrAction(w http.ResponseWriter, r *http.Request) {
-	user,ok:=s.requireAuth(w,r);if !ok{return}
-	if !user.Admin{http.Error(w,"forbidden",http.StatusForbidden);return}
-	path:=strings.TrimPrefix(r.URL.Path,"/api/dvrs/")
-	if strings.HasSuffix(path,"/channels"){
-		idText:=strings.TrimSuffix(path,"/channels")
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/dvrs/")
+	if strings.HasSuffix(path, "/channels") {
+		idText := strings.TrimSuffix(path, "/channels")
 		var id int64
-		if _,err:=fmt.Sscanf(idText,"%d",&id);err!=nil||id<=0{http.Error(w,"invalid dvr id",400);return}
-		switch r.Method{
+		if _, err := fmt.Sscanf(idText, "%d", &id); err != nil || id <= 0 {
+			http.Error(w, "invalid dvr id", 400)
+			return
+		}
+		switch r.Method {
 		case http.MethodGet:
-			rows,err:=s.db.Query("SELECT id, dvr_channel, name, enabled, sort_order FROM cameras WHERE dvr_device_id=? AND source_type='dvr' ORDER BY dvr_channel,id",id)
-			if err!=nil{http.Error(w,err.Error(),500);return}
+			rows, err := s.db.Query("SELECT id, dvr_channel, name, enabled, sort_order FROM cameras WHERE dvr_device_id=? AND source_type='dvr' ORDER BY dvr_channel,id", id)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
 			defer rows.Close()
-			type channelItem struct{ID int64 `json:"id"`;Channel int `json:"channel"`;Name string `json:"name"`;Enabled bool `json:"enabled"`;SortOrder int `json:"sort_order"`}
-			out:=make([]channelItem,0)
-			for rows.Next(){var it channelItem;if err:=rows.Scan(&it.ID,&it.Channel,&it.Name,&it.Enabled,&it.SortOrder);err!=nil{http.Error(w,err.Error(),500);return};out=append(out,it)}
-			if err:=rows.Err();err!=nil{http.Error(w,err.Error(),500);return}
-			jsonResponse(w,out);return
+			type channelItem struct {
+				ID        int64  `json:"id"`
+				Channel   int    `json:"channel"`
+				Name      string `json:"name"`
+				Enabled   bool   `json:"enabled"`
+				SortOrder int    `json:"sort_order"`
+			}
+			out := make([]channelItem, 0)
+			for rows.Next() {
+				var it channelItem
+				if err := rows.Scan(&it.ID, &it.Channel, &it.Name, &it.Enabled, &it.SortOrder); err != nil {
+					http.Error(w, err.Error(), 500)
+					return
+				}
+				out = append(out, it)
+			}
+			if err := rows.Err(); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			jsonResponse(w, out)
+			return
 		case http.MethodPut:
-			var p struct{Channel int `json:"channel"`;Enabled bool `json:"enabled"`}
-			if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return}
-			res,err:=s.db.Exec("UPDATE cameras SET enabled=? WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?",p.Enabled,id,p.Channel)
-			if err!=nil{http.Error(w,err.Error(),500);return}
-			if n,_:=res.RowsAffected();n==0{http.Error(w,"channel not found",404);return}
+			var p struct {
+				Channel int  `json:"channel"`
+				Enabled bool `json:"enabled"`
+			}
+			if err := decodeJSON(r, &p); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			res, err := s.db.Exec("UPDATE cameras SET enabled=? WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?", p.Enabled, id, p.Channel)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				http.Error(w, "channel not found", 404)
+				return
+			}
 			var slug string
-			if err:=s.db.QueryRow("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?",id,p.Channel).Scan(&slug);err==nil{
-				if !p.Enabled{s.stop(slug)}else{
+			if err := s.db.QueryRow("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?", id, p.Channel).Scan(&slug); err == nil {
+				if !p.Enabled {
+					s.stop(slug)
+				} else {
 					var autostart bool
-					if err:=s.db.QueryRow("SELECT autostart FROM cameras WHERE slug=?",slug).Scan(&autostart);err==nil&&autostart{
-						if cam,ok:=s.findCamera(slug);ok{if err:=s.start(cam);err!=nil{log.Printf("DVR channel %s start failed: %v",slug,err)}}
+					if err := s.db.QueryRow("SELECT autostart FROM cameras WHERE slug=?", slug).Scan(&autostart); err == nil && autostart {
+						if cam, ok := s.findCamera(slug); ok {
+							if err := s.start(cam); err != nil {
+								log.Printf("DVR channel %s start failed: %v", slug, err)
+							}
+						}
 					}
 				}
 			}
-			jsonResponse(w,map[string]any{"status":"ok","channel":p.Channel,"enabled":p.Enabled,"camera_id":slug});return
+			jsonResponse(w, map[string]any{"status": "ok", "channel": p.Channel, "enabled": p.Enabled, "camera_id": slug})
+			return
 		default:
-			w.WriteHeader(http.StatusMethodNotAllowed);return
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
 		}
 	}
-	idText:=path
-	if idText==""||strings.Contains(idText,"/"){http.Error(w,"invalid dvr id",400);return}
-	var id int64;if _,err:=fmt.Sscanf(idText,"%d",&id);err!=nil||id<=0{http.Error(w,"invalid dvr id",400);return}
-	switch r.Method{
+	idText := path
+	if idText == "" || strings.Contains(idText, "/") {
+		http.Error(w, "invalid dvr id", 400)
+		return
+	}
+	var id int64
+	if _, err := fmt.Sscanf(idText, "%d", &id); err != nil || id <= 0 {
+		http.Error(w, "invalid dvr id", 400)
+		return
+	}
+	switch r.Method {
 	case http.MethodPut:
-		var p dvrPayload;if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return}
-		p.Name=strings.TrimSpace(p.Name);p.IP=strings.TrimSpace(p.IP);p.Username=strings.TrimSpace(p.Username)
-		if p.Name==""||net.ParseIP(p.IP)==nil||p.Username==""{http.Error(w,"name, ip and username are required",400);return}
-		enabled,autostart,sortOrder:=payloadDefaults(cameraPayload{Enabled:p.Enabled,Autostart:p.Autostart,SortOrder:p.SortOrder})
-		channels:=16;if p.Channels!=nil&&*p.Channels>0{channels=*p.Channels};if channels>32{channels=32}
-		var sectionID any;if p.SectionID!=nil&&*p.SectionID>0{sectionID=*p.SectionID}
-		res,err:=s.db.Exec("UPDATE dvr_devices SET section_id=?,name=?,ip=?,username=?,password=CASE WHEN ?<>'' THEN ? ELSE password END,enabled=?,sort_order=?,channel_count=? WHERE id=?",sectionID,p.Name,p.IP,p.Username,p.Password,p.Password,enabled,sortOrder,channels,id)
-		if err!=nil{http.Error(w,err.Error(),409);return};if n,_:=res.RowsAffected();n==0{http.Error(w,"DVR not found",404);return}
-		_,_=s.db.Exec("UPDATE cameras SET section_id=?,name=CONCAT(?, ' / CH', LPAD(dvr_channel,2,'0')),autostart=? WHERE dvr_device_id=? AND source_type='dvr'",sectionID,p.Name,autostart,id)
-		_,_=s.db.Exec("UPDATE cameras SET enabled=0 WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel>?",id,channels)
-		var dvrIP,dvrUser,dvrPass string
-		if err:=s.db.QueryRow("SELECT ip,COALESCE(username,''),COALESCE(password,'') FROM dvr_devices WHERE id=?",id).Scan(&dvrIP,&dvrUser,&dvrPass);err==nil&&dvrIP!=""{
-			for ch:=1;ch<=channels;ch++{
+		var p dvrPayload
+		if err := decodeJSON(r, &p); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.Name = strings.TrimSpace(p.Name)
+		p.IP = strings.TrimSpace(p.IP)
+		p.Username = strings.TrimSpace(p.Username)
+		if p.Name == "" || net.ParseIP(p.IP) == nil || p.Username == "" {
+			http.Error(w, "name, ip and username are required", 400)
+			return
+		}
+		enabled, autostart, sortOrder := payloadDefaults(cameraPayload{Enabled: p.Enabled, Autostart: p.Autostart, SortOrder: p.SortOrder})
+		channels := 16
+		if p.Channels != nil && *p.Channels > 0 {
+			channels = *p.Channels
+		}
+		if channels > 32 {
+			channels = 32
+		}
+		var sectionID any
+		if p.SectionID != nil && *p.SectionID > 0 {
+			sectionID = *p.SectionID
+		}
+		res, err := s.db.Exec("UPDATE dvr_devices SET section_id=?,name=?,ip=?,username=?,password=CASE WHEN ?<>'' THEN ? ELSE password END,enabled=?,sort_order=?,channel_count=? WHERE id=?", sectionID, p.Name, p.IP, p.Username, p.Password, p.Password, enabled, sortOrder, channels, id)
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			http.Error(w, "DVR not found", 404)
+			return
+		}
+		_, _ = s.db.Exec("UPDATE cameras SET section_id=?,name=CONCAT(?, ' / CH', LPAD(dvr_channel,2,'0')),autostart=? WHERE dvr_device_id=? AND source_type='dvr'", sectionID, p.Name, autostart, id)
+		_, _ = s.db.Exec("UPDATE cameras SET enabled=0 WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel>?", id, channels)
+		var dvrIP, dvrUser, dvrPass string
+		if err := s.db.QueryRow("SELECT ip,COALESCE(username,''),COALESCE(password,'') FROM dvr_devices WHERE id=?", id).Scan(&dvrIP, &dvrUser, &dvrPass); err == nil && dvrIP != "" {
+			for ch := 1; ch <= channels; ch++ {
 				var n int
-				if err:=s.db.QueryRow("SELECT COUNT(*) FROM cameras WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?",id,ch).Scan(&n);err!=nil||n>0{continue}
-				slug:=fmt.Sprintf("dvr-%d-ch-%02d",id,ch)
-				camName:=fmt.Sprintf("%s / CH%02d",p.Name,ch)
-				mainRTSP:=fmt.Sprintf("rtsp://%s:554/Streaming/Channels/%d",dvrIP,ch*100+1)
-				if _,err:=s.db.Exec("INSERT INTO cameras (section_id,slug,name,rtsp_url,enabled,autostart,sort_order,source_type,dvr_device_id,dvr_channel) VALUES (?,?,?,?,?,?,?,?,?,?)",sectionID,slug,camName,mainRTSP,enabled,autostart,sortOrder+ch-1,"dvr",id,ch);err!=nil{http.Error(w,err.Error(),409);return}
+				if err := s.db.QueryRow("SELECT COUNT(*) FROM cameras WHERE dvr_device_id=? AND source_type='dvr' AND dvr_channel=?", id, ch).Scan(&n); err != nil || n > 0 {
+					continue
+				}
+				slug := fmt.Sprintf("dvr-%d-ch-%02d", id, ch)
+				camName := fmt.Sprintf("%s / CH%02d", p.Name, ch)
+				mainRTSP := fmt.Sprintf("rtsp://%s:554/Streaming/Channels/%d", dvrIP, ch*100+1)
+				if _, err := s.db.Exec("INSERT INTO cameras (section_id,slug,name,rtsp_url,enabled,autostart,sort_order,source_type,dvr_device_id,dvr_channel) VALUES (?,?,?,?,?,?,?,?,?,?)", sectionID, slug, camName, mainRTSP, enabled, autostart, sortOrder+ch-1, "dvr", id, ch); err != nil {
+					http.Error(w, err.Error(), 409)
+					return
+				}
 			}
 		}
-		if err:=s.stopDVRChannels(id);err!=nil{http.Error(w,err.Error(),500);return}
-		if err:=s.reloadCameras();err!=nil{http.Error(w,err.Error(),500);return}
-		if enabled&&autostart{
-			rows,err:=s.db.Query("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr'",id)
-			if err==nil{defer rows.Close();for rows.Next(){var slug string;if rows.Scan(&slug)==nil{if cam,ok:=s.findCamera(slug);ok{if err:=s.start(cam);err!=nil{log.Printf("DVR channel %s start failed: %v",slug,err)}}}}}
+		if err := s.stopDVRChannels(id); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
 		}
-		jsonResponse(w,map[string]any{"status":"ok"})
+		if err := s.reloadCameras(); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if enabled && autostart {
+			rows, err := s.db.Query("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr'", id)
+			if err == nil {
+				defer rows.Close()
+				for rows.Next() {
+					var slug string
+					if rows.Scan(&slug) == nil {
+						if cam, ok := s.findCamera(slug); ok {
+							if err := s.start(cam); err != nil {
+								log.Printf("DVR channel %s start failed: %v", slug, err)
+							}
+						}
+					}
+				}
+			}
+		}
+		jsonResponse(w, map[string]any{"status": "ok"})
 	case http.MethodDelete:
-		if err:=s.stopDVRChannels(id);err!=nil{http.Error(w,err.Error(),500);return}
-		res,err:=s.db.Exec("DELETE FROM dvr_devices WHERE id=?",id);if err!=nil{http.Error(w,err.Error(),409);return};if n,_:=res.RowsAffected();n==0{http.Error(w,"DVR not found",404);return}
-		if err:=s.reloadCameras();err!=nil{http.Error(w,err.Error(),500);return}
-		jsonResponse(w,map[string]any{"status":"ok"})
-	default:w.WriteHeader(http.StatusMethodNotAllowed)
+		if err := s.stopDVRChannels(id); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		res, err := s.db.Exec("DELETE FROM dvr_devices WHERE id=?", id)
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			http.Error(w, "DVR not found", 404)
+			return
+		}
+		if err := s.reloadCameras(); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		jsonResponse(w, map[string]any{"status": "ok"})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
 func (s *Server) stopDVRChannels(dvrID int64) error {
-	rows,err:=s.db.Query("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr'",dvrID)
-	if err!=nil{return err}
+	rows, err := s.db.Query("SELECT slug FROM cameras WHERE dvr_device_id=? AND source_type='dvr'", dvrID)
+	if err != nil {
+		return err
+	}
 	var ids []string
-	for rows.Next(){var id string;if err:=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
-	rErr:=rows.Err();rows.Close()
-	if rErr!=nil{return rErr}
-	for _,id:=range ids{s.stop(id)}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rErr := rows.Err()
+	rows.Close()
+	if rErr != nil {
+		return rErr
+	}
+	for _, id := range ids {
+		s.stop(id)
+	}
 	return nil
 }
 
 func (s *Server) camerasAPI(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
-	if r.Method != http.MethodGet && !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodGet && !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.listCameras(w, r)
@@ -622,7 +888,14 @@ func (s *Server) camerasAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createCamera(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }; if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	var p cameraPayload
 	if err := decodeJSON(r, &p); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -756,36 +1029,44 @@ func (s *Server) reloadCameras() error {
 }
 
 func (s *Server) listCameras(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
 	type item struct {
-		DBID int64 `json:"db_id"`
-		ID string `json:"id"`
-		Name string `json:"name"`
-		Enabled bool `json:"enabled"`
-		Autostart bool `json:"autostart"`
-		Running bool `json:"running"`
-		Recording bool `json:"recording"`
-		Started string `json:"started,omitempty"`
+		DBID          int64  `json:"db_id"`
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		Enabled       bool   `json:"enabled"`
+		Autostart     bool   `json:"autostart"`
+		Running       bool   `json:"running"`
+		Recording     bool   `json:"recording"`
+		Started       string `json:"started,omitempty"`
 		RecordingFile string `json:"recording_file,omitempty"`
-		StreamOK bool `json:"stream_ok"`
-		StreamError string `json:"stream_error,omitempty"`
-		LastFrame string `json:"last_frame,omitempty"`
-		SectionID *int64 `json:"section_id,omitempty"`
-		SectionName string `json:"section_name,omitempty"`
-		SortOrder int `json:"sort_order"`
-		MainStream string `json:"main_stream"`
-		SubStream string `json:"sub_stream"`
-		SourceType string `json:"source_type"`
-		DVRName string `json:"dvr_name,omitempty"`
-		DVRChannel int `json:"dvr_channel,omitempty"`
+		StreamOK      bool   `json:"stream_ok"`
+		StreamError   string `json:"stream_error,omitempty"`
+		LastFrame     string `json:"last_frame,omitempty"`
+		SectionID     *int64 `json:"section_id,omitempty"`
+		SectionName   string `json:"section_name,omitempty"`
+		SortOrder     int    `json:"sort_order"`
+		MainStream    string `json:"main_stream"`
+		SubStream     string `json:"sub_stream"`
+		SourceType    string `json:"source_type"`
+		DVRName       string `json:"dvr_name,omitempty"`
+		DVRChannel    int    `json:"dvr_channel,omitempty"`
 	}
 	showAll := r.URL.Query().Get("all") == "1" && user.Admin
 	s.mu.RLock()
 	out := make([]item, 0, len(s.cameras))
 	for _, c := range s.cameras {
-		if !s.userCanViewCamera(user, c.ID) { continue }
-		if !showAll && !c.Enabled { continue }
+		if !s.userCanViewCamera(user, c.ID) {
+			continue
+		}
+		if !showAll && !c.Enabled {
+			continue
+		}
 		rt := s.runtimes[c.ID]
+		recording := s.recordingRuntimes[c.ID]
 		it := item{
 			DBID: c.DBID, ID: c.ID, Name: c.Name, Enabled: c.Enabled, Autostart: c.Autostart,
 			Running: rt != nil, SectionName: c.SectionName, SortOrder: c.SortOrder,
@@ -797,11 +1078,15 @@ func (s *Server) listCameras(w http.ResponseWriter, r *http.Request) {
 		}
 		if rt != nil {
 			it.Started = rt.Started.Format(time.RFC3339)
-			it.Recording = rt.Recording
-			it.RecordingFile = rt.RecordingFile
 			it.StreamOK = rt.StreamOK
 			it.StreamError = rt.StreamError
-			if !rt.LastFrame.IsZero() { it.LastFrame = rt.LastFrame.Format(time.RFC3339) }
+			if !rt.LastFrame.IsZero() {
+				it.LastFrame = rt.LastFrame.Format(time.RFC3339)
+			}
+		}
+		if recording != nil {
+			it.Recording = recording.Recording
+			it.RecordingFile = recording.RecordingFile
 		}
 		out = append(out, it)
 	}
@@ -810,21 +1095,31 @@ func (s *Server) listCameras(w http.ResponseWriter, r *http.Request) {
 }
 
 type scanResult struct {
-	IP string `json:"ip"`
-	RTSP bool `json:"rtsp"`
-	HTTP bool `json:"http"`
-	HTTPS bool `json:"https"`
+	IP     string `json:"ip"`
+	RTSP   bool   `json:"rtsp"`
+	HTTP   bool   `json:"http"`
+	HTTPS  bool   `json:"https"`
 	Server string `json:"server,omitempty"`
 }
 
 func (s *Server) scanAPI(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.requireAuth(w, r)
-	if !ok { return }
-	if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
-	if r.Method != http.MethodGet { w.WriteHeader(http.StatusMethodNotAllowed); return }
+	if !ok {
+		return
+	}
+	if !user.Admin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 
 	cidr := strings.TrimSpace(r.URL.Query().Get("cidr"))
-	if cidr == "" { cidr = "10.120.10.0/24" }
+	if cidr == "" {
+		cidr = "10.120.10.0/24"
+	}
 	ip, network, err := net.ParseCIDR(cidr)
 	ones, bits := 0, 0
 	if network != nil {
@@ -834,7 +1129,10 @@ func (s *Server) scanAPI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cidr must be an IPv4 /24 network", http.StatusBadRequest)
 		return
 	}
-	if !isPrivateIPv4(ip) { http.Error(w, "only private IPv4 networks are allowed", http.StatusBadRequest); return }
+	if !isPrivateIPv4(ip) {
+		http.Error(w, "only private IPv4 networks are allowed", http.StatusBadRequest)
+		return
+	}
 
 	results := make([]scanResult, 0, 32)
 	var mu sync.Mutex
@@ -842,33 +1140,42 @@ func (s *Server) scanAPI(w http.ResponseWriter, r *http.Request) {
 	sem := make(chan struct{}, 32)
 
 	for host := network.IP.Mask(network.Mask); network.Contains(host); incIPv4(host) {
-		if host.Equal(network.IP.Mask(network.Mask)) || host[3] == 255 { continue }
+		if host.Equal(network.IP.Mask(network.Mask)) || host[3] == 255 {
+			continue
+		}
 		h := append(net.IP(nil), host...)
 		wg.Add(1)
 		go func(ip string) {
 			defer wg.Done()
-			sem <- struct{}{}; defer func(){<-sem}()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			r := scanHost(ip)
 			if r.RTSP || r.HTTP || r.HTTPS {
-				mu.Lock(); results = append(results, r); mu.Unlock()
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
 			}
 		}(h.String())
 	}
 	wg.Wait()
-	slices.SortFunc(results, func(a,b scanResult) int { return strings.Compare(a.IP,b.IP) })
+	slices.SortFunc(results, func(a, b scanResult) int { return strings.Compare(a.IP, b.IP) })
 	jsonResponse(w, results)
 }
 
 func isPrivateIPv4(ip net.IP) bool {
 	v := ip.To4()
-	if v == nil { return false }
+	if v == nil {
+		return false
+	}
 	return v[0] == 10 || (v[0] == 172 && v[1] >= 16 && v[1] <= 31) || (v[0] == 192 && v[1] == 168)
 }
 
 func incIPv4(ip net.IP) {
-	for i := len(ip)-1; i >= 0; i-- {
+	for i := len(ip) - 1; i >= 0; i-- {
 		ip[i]++
-		if ip[i] != 0 { break }
+		if ip[i] != 0 {
+			break
+		}
 	}
 }
 
@@ -878,7 +1185,7 @@ func scanHost(ip string) scanResult {
 	r.HTTP = tcpOpen(ip, 80)
 	r.HTTPS = tcpOpen(ip, 443)
 	if r.HTTP {
-		client := &http.Client{Timeout: 800*time.Millisecond}
+		client := &http.Client{Timeout: 800 * time.Millisecond}
 		if resp, err := client.Get("http://" + ip + "/"); err == nil {
 			r.Server = resp.Header.Get("Server")
 			resp.Body.Close()
@@ -889,13 +1196,18 @@ func scanHost(ip string) scanResult {
 
 func tcpOpen(ip string, port int) bool {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 350*time.Millisecond)
-	if err != nil { return false }
+	if err != nil {
+		return false
+	}
 	conn.Close()
 	return true
 }
 
 func (s *Server) cameraAction(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r); if !ok { return }
+	user, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/cameras/"), "/")
 	if len(parts) != 2 || parts[0] == "" {
 		w.WriteHeader(http.StatusNotFound)
@@ -904,33 +1216,51 @@ func (s *Server) cameraAction(w http.ResponseWriter, r *http.Request) {
 	id, action := parts[0], parts[1]
 
 	if action == "snapshot" && r.Method == http.MethodGet {
-		if !s.userCanViewCamera(user, id) { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !s.userCanViewCamera(user, id) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.cameraSnapshot(w, r, id)
 		return
 	}
 
 	if action == "webrtc" && r.Method == http.MethodPost {
-		if !s.userCanViewCamera(user, id) { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !s.userCanViewCamera(user, id) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.cameraWebRTC(w, r, id)
 		return
 	}
 	if action == "archive" && r.Method == http.MethodGet {
-		if !s.userCanViewCamera(user, id) { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !s.userCanViewCamera(user, id) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.cameraArchive(w, r, id)
 		return
 	}
 	if action == "details" && r.Method == http.MethodGet {
-		if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !user.Admin {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.cameraDetails(w, id)
 		return
 	}
 	if action == "update" && r.Method == http.MethodPut {
-		if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !user.Admin {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.updateCamera(w, r, id)
 		return
 	}
 	if action == "delete" && r.Method == http.MethodDelete {
-		if !user.Admin { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !user.Admin {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.deleteCamera(w, id)
 		return
 	}
@@ -946,8 +1276,14 @@ func (s *Server) cameraAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "start":
-		if !user.Admin && !user.CanControl { http.Error(w, "forbidden", http.StatusForbidden); return }
-		if !s.userCanViewCamera(user, camera.ID) { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !user.Admin && !user.CanControl {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if !s.userCanViewCamera(user, camera.ID) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if !camera.Enabled {
 			http.Error(w, "camera disabled", http.StatusConflict)
 			return
@@ -957,8 +1293,14 @@ func (s *Server) cameraAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "stop":
-		if !user.Admin && !user.CanControl { http.Error(w, "forbidden", http.StatusForbidden); return }
-		if !s.userCanViewCamera(user, camera.ID) { http.Error(w, "forbidden", http.StatusForbidden); return }
+		if !user.Admin && !user.CanControl {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if !s.userCanViewCamera(user, camera.ID) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		s.stop(id)
 	default:
 		http.Error(w, "unknown action", http.StatusNotFound)
@@ -988,7 +1330,7 @@ func (s *Server) cameraSnapshot(w http.ResponseWriter, r *http.Request, id strin
 
 	client := &http.Client{
 		Transport: dac.NewDigestTransport(camera.Username, camera.Password, http.DefaultTransport),
-		Timeout: 15 * time.Second,
+		Timeout:   15 * time.Second,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1073,7 +1415,7 @@ func (s *Server) probeSnapshot(id string) {
 
 	client := &http.Client{
 		Transport: dac.NewDigestTransport(camera.Username, camera.Password, http.DefaultTransport),
-		Timeout: 6 * time.Second,
+		Timeout:   6 * time.Second,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1109,7 +1451,7 @@ func (s *Server) start(camera Camera) error {
 	}
 	s.mu.Unlock()
 
-// Keep the original MAIN source for recording and expose a separate H264 source
+	// Keep the original MAIN source for recording and expose a separate H264 source
 	// only for browsers that cannot decode the camera's H265 stream over WebRTC.
 	if err := s.ensureGo2RTCStream(camera.ID+"_main", camera.RTSP); err != nil {
 		return fmt.Errorf("go2rtc main stream: %w", err)
@@ -1135,7 +1477,7 @@ func (s *Server) start(camera Camera) error {
 	s.runtimes[camera.ID] = rt
 	s.mu.Unlock()
 
-if camera.SourceType == "dvr" {
+	if camera.SourceType == "dvr" {
 		s.mu.Lock()
 		if current := s.runtimes[camera.ID]; current != nil {
 			current.StreamOK = true
@@ -1146,7 +1488,7 @@ if camera.SourceType == "dvr" {
 		go s.motionLoop(ctx, camera)
 	}
 	log.Printf("camera %s started via go2rtc: main=%s sub=%s source=%s", camera.ID, camera.ID+"_main", camera.ID+"_sub", camera.SourceType)
-		return nil
+	return nil
 }
 
 func (s *Server) stop(id string) {
@@ -1160,8 +1502,8 @@ func (s *Server) stop(id string) {
 	if rt.StopTimer != nil {
 		rt.StopTimer.Stop()
 	}
-	if rt.RecordCancel != nil {
-		rt.RecordCancel()
+	if recording := s.recordingRuntimes[id]; recording != nil && recording.Cancel != nil {
+		recording.Cancel()
 	}
 	rt.Cancel()
 	s.mu.Unlock()
@@ -1322,16 +1664,32 @@ func (s *Server) motionActive(id string) {
 		s.mu.Unlock()
 		return
 	}
-	if rt.StopTimer != nil {
-		rt.StopTimer.Stop()
-		rt.StopTimer = nil
+
+	motion := s.motionRuntimes[id]
+	if motion == nil {
+		motion = &motionRuntime{}
+		s.motionRuntimes[id] = motion
 	}
-	already := rt.Recording
-	recentAttempt := !rt.LastRecordAttempt.IsZero() && time.Since(rt.LastRecordAttempt) < 10*time.Second
+
+	if motion.StopTimer != nil {
+		motion.StopTimer.Stop()
+		motion.StopTimer = nil
+	}
+
+	motion.Active = true
+	motion.MotionUntil = time.Now()
+
+	// Запись пока ещё хранится в cameraRuntime.
+	recording := s.recordingRuntimes[id]
+	already := recording != nil && recording.Recording
+	recentAttempt := !motion.LastRecordAttempt.IsZero() &&
+		time.Since(motion.LastRecordAttempt) < 10*time.Second
+
 	if !already && !recentAttempt {
-		rt.LastRecordAttempt = time.Now()
+		motion.LastRecordAttempt = time.Now()
 	}
 	s.mu.Unlock()
+
 	if !already && !recentAttempt {
 		if err := s.startRecording(id); err != nil {
 			log.Printf("camera %s start recording: %v", id, err)
@@ -1341,16 +1699,26 @@ func (s *Server) motionActive(id string) {
 
 func (s *Server) motionInactive(id string) {
 	s.mu.Lock()
-	rt := s.runtimes[id]
-	if rt == nil {
+	if s.runtimes[id] == nil {
 		s.mu.Unlock()
 		return
 	}
-	if rt.StopTimer != nil {
-		rt.StopTimer.Stop()
+
+	motion := s.motionRuntimes[id]
+	if motion == nil {
+		motion = &motionRuntime{}
+		s.motionRuntimes[id] = motion
 	}
+
+	if motion.StopTimer != nil {
+		motion.StopTimer.Stop()
+	}
+
+	motion.Active = false
 	delay := time.Duration(s.cfg.MotionPostSeconds) * time.Second
-	rt.StopTimer = time.AfterFunc(delay, func() {
+	motion.MotionUntil = time.Now().Add(delay)
+
+	motion.StopTimer = time.AfterFunc(delay, func() {
 		s.stopRecording(id)
 	})
 	s.mu.Unlock()
@@ -1367,33 +1735,45 @@ func (s *Server) startRecording(id string) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
-	rt := s.runtimes[id]
-	if rt == nil {
+
+	// Пока сохраняем прежнее условие запуска: просмотр должен быть активен.
+	if s.runtimes[id] == nil {
 		s.mu.Unlock()
 		cancel()
 		return fmt.Errorf("camera is stopped")
 	}
-	if rt.Recording {
+
+	recording := s.recordingRuntimes[id]
+	if recording == nil {
+		recording = &recordingRuntime{}
+		s.recordingRuntimes[id] = recording
+	}
+	if recording.Recording {
 		s.mu.Unlock()
 		cancel()
 		return nil
 	}
-	rt.Recording = true
-	rt.RecordCancel = cancel
+
+	recording.Generation++
+	generation := recording.Generation
+	recording.Recording = true
+	recording.Cancel = cancel
+	recording.RecordingFile = ""
 	s.mu.Unlock()
 
-	go s.recordLoop(ctx, camera)
+	go s.recordLoop(ctx, camera, generation)
 	log.Printf("camera %s recording started in segmented archive mode", id)
 	return nil
 }
 
-func (s *Server) recordLoop(ctx context.Context, camera Camera) {
+func (s *Server) recordLoop(ctx context.Context, camera Camera, generation uint64) {
 	defer func() {
 		s.mu.Lock()
-		if rt := s.runtimes[camera.ID]; rt != nil {
-			rt.Recording = false
-			rt.RecordCancel = nil
-			rt.RecordingFile = ""
+		if recording := s.recordingRuntimes[camera.ID]; recording != nil &&
+			recording.Generation == generation {
+			recording.Recording = false
+			recording.Cancel = nil
+			recording.RecordingFile = ""
 		}
 		s.mu.Unlock()
 		log.Printf("camera %s recording stopped", camera.ID)
@@ -1427,8 +1807,9 @@ func (s *Server) recordLoop(ctx context.Context, camera Camera) {
 
 		path := filepath.Join(dir, started.Format("15-04-05.000")+".mp4")
 		s.mu.Lock()
-		if rt := s.runtimes[camera.ID]; rt != nil {
-			rt.RecordingFile = path
+		if recording := s.recordingRuntimes[camera.ID]; recording != nil &&
+			recording.Generation == generation {
+			recording.RecordingFile = path
 		}
 		s.mu.Unlock()
 
@@ -1492,12 +1873,13 @@ func (s *Server) recordSegment(parent context.Context, camera Camera, path strin
 func (s *Server) stopRecording(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rt := s.runtimes[id]
-	if rt == nil || !rt.Recording {
+
+	recording := s.recordingRuntimes[id]
+	if recording == nil || !recording.Recording {
 		return
 	}
-	if rt.RecordCancel != nil {
-		rt.RecordCancel()
+	if recording.Cancel != nil {
+		recording.Cancel()
 	}
 }
 
@@ -1606,17 +1988,16 @@ func withHeaders(next http.Handler) http.Handler {
 	})
 }
 
-
 // --- Authentication and access control ---
 
 type authUser struct {
-	ID int64
-	Username string
+	ID          int64
+	Username    string
 	DisplayName string
-	Admin bool
-	CanControl bool
+	Admin       bool
+	CanControl  bool
 	AllSections bool
-	AllCameras bool
+	AllCameras  bool
 }
 
 // Login persists until the user explicitly logs out.
@@ -1634,18 +2015,27 @@ func sessionTokenHash(r *http.Request) (string, bool) {
 
 func (s *Server) currentUser(r *http.Request) (authUser, bool) {
 	tokenHash, ok := sessionTokenHash(r)
-	if !ok { return authUser{}, false }
+	if !ok {
+		return authUser{}, false
+	}
 	var u authUser
 	var admin, canControl, allSections, allCameras int
-	err := s.db.QueryRow("SELECT u.id,u.username,u.display_name,EXISTS(SELECT 1 FROM user_roles ur JOIN roles rr ON rr.id=ur.role_id WHERE ur.user_id=u.id AND rr.code='admin'),EXISTS(SELECT 1 FROM user_roles ur JOIN roles rr ON rr.id=ur.role_id JOIN role_permissions rp ON rp.role_id=rr.id WHERE ur.user_id=u.id AND rp.permission='camera.control'),u.all_sections,u.all_cameras FROM sessions se JOIN users u ON u.id=se.user_id WHERE se.token_hash=? AND u.is_active=1", tokenHash).Scan(&u.ID,&u.Username,&u.DisplayName,&admin,&canControl,&allSections,&allCameras)
-	if err != nil { return authUser{}, false }
-	u.Admin=admin!=0; u.CanControl=canControl!=0; u.AllSections=allSections!=0; u.AllCameras=allCameras!=0
-	return u,true
+	err := s.db.QueryRow("SELECT u.id,u.username,u.display_name,EXISTS(SELECT 1 FROM user_roles ur JOIN roles rr ON rr.id=ur.role_id WHERE ur.user_id=u.id AND rr.code='admin'),EXISTS(SELECT 1 FROM user_roles ur JOIN roles rr ON rr.id=ur.role_id JOIN role_permissions rp ON rp.role_id=rr.id WHERE ur.user_id=u.id AND rp.permission='camera.control'),u.all_sections,u.all_cameras FROM sessions se JOIN users u ON u.id=se.user_id WHERE se.token_hash=? AND u.is_active=1", tokenHash).Scan(&u.ID, &u.Username, &u.DisplayName, &admin, &canControl, &allSections, &allCameras)
+	if err != nil {
+		return authUser{}, false
+	}
+	u.Admin = admin != 0
+	u.CanControl = canControl != 0
+	u.AllSections = allSections != 0
+	u.AllCameras = allCameras != 0
+	return u, true
 }
 
 func (s *Server) refreshSession(w http.ResponseWriter, r *http.Request) {
 	tokenHash, ok := sessionTokenHash(r)
-	if !ok { return }
+	if !ok {
+		return
+	}
 	if _, err := s.db.Exec("UPDATE sessions SET expires_at=? WHERE token_hash=?", time.Now().Add(sessionDuration), tokenHash); err != nil {
 		return
 	}
@@ -1654,134 +2044,516 @@ func (s *Server) refreshSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) requireAuth(w http.ResponseWriter,r *http.Request)(authUser,bool){
-	u,ok:=s.currentUser(r)
-	if !ok { jsonResponseStatus(w,http.StatusUnauthorized,map[string]any{"error":"unauthorized"}); return authUser{},false }
-	s.refreshSession(w,r)
-	return u,true
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (authUser, bool) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		jsonResponseStatus(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return authUser{}, false
+	}
+	s.refreshSession(w, r)
+	return u, true
 }
 
-func jsonResponseStatus(w http.ResponseWriter,status int,v any){
-	w.Header().Set("Content-Type","application/json; charset=utf-8"); w.Header().Set("Cache-Control","no-store"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v)
+func jsonResponseStatus(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
-func randomBytes(n int)([]byte,error){b:=make([]byte,n);_,err:=rand.Read(b);return b,err}
+func randomBytes(n int) ([]byte, error) { b := make([]byte, n); _, err := rand.Read(b); return b, err }
 
-func pbkdf2SHA256(password string,salt []byte,iterations,keyLen int)[]byte{
-	out:=make([]byte,0,keyLen)
-	for block:=1;len(out)<keyLen;block++{
-		m:=hmac.New(sha256.New,[]byte(password));m.Write(salt);m.Write([]byte{byte(block>>24),byte(block>>16),byte(block>>8),byte(block)});u:=m.Sum(nil);t:=append([]byte(nil),u...)
-		for i:=1;i<iterations;i++{m=hmac.New(sha256.New,[]byte(password));m.Write(u);u=m.Sum(nil);for j:=range t{t[j]^=u[j]}}
-		out=append(out,t...)
+func pbkdf2SHA256(password string, salt []byte, iterations, keyLen int) []byte {
+	out := make([]byte, 0, keyLen)
+	for block := 1; len(out) < keyLen; block++ {
+		m := hmac.New(sha256.New, []byte(password))
+		m.Write(salt)
+		m.Write([]byte{byte(block >> 24), byte(block >> 16), byte(block >> 8), byte(block)})
+		u := m.Sum(nil)
+		t := append([]byte(nil), u...)
+		for i := 1; i < iterations; i++ {
+			m = hmac.New(sha256.New, []byte(password))
+			m.Write(u)
+			u = m.Sum(nil)
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		out = append(out, t...)
 	}
 	return out[:keyLen]
 }
 
-func hashPassword(password string)(string,error){salt,err:=randomBytes(16);if err!=nil{return "",err};key:=pbkdf2SHA256(password,salt,120000,32);return fmt.Sprintf("pbkdf2-sha256$120000$%x$%x",salt,key),nil}
-
-func verifyPassword(password,encoded string)bool{
-	p:=strings.Split(encoded,"$");if len(p)!=4||p[0]!="pbkdf2-sha256"{return false};it,err:=strconv.Atoi(p[1]);if err!=nil||it<10000||it>1000000{return false};salt,err:=hex.DecodeString(p[2]);if err!=nil{return false};want,err:=hex.DecodeString(p[3]);if err!=nil{return false};got:=pbkdf2SHA256(password,salt,it,len(want));return subtle.ConstantTimeCompare(got,want)==1
-}
-
-func (s *Server) createSession(userID int64)(string,error){
-	b,err:=randomBytes(32);if err!=nil{return "",err};token:=fmt.Sprintf("%x",b);sum:=sha256.Sum256([]byte(token));_,err=s.db.Exec("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES(?,?,?)",userID,fmt.Sprintf("%x",sum[:]),time.Now().Add(sessionDuration));return token,err
-}
-
-func setSessionCookie(w http.ResponseWriter,token string){http.SetCookie(w,&http.Cookie{Name:"video_session",Value:token,Path:"/",HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:int(sessionDuration.Seconds())})}
-
-func (s *Server) authStatus(w http.ResponseWriter,r *http.Request){
-	var n int
-	if err:=s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n);err!=nil{http.Error(w,err.Error(),500);return}
-	u,ok:=s.currentUser(r)
-	var user any=nil
-	if ok{
-		s.refreshSession(w,r)
-		user=map[string]any{"id":u.ID,"username":u.Username,"display_name":u.DisplayName,"admin":u.Admin,"can_control":u.CanControl}
+func hashPassword(password string) (string, error) {
+	salt, err := randomBytes(16)
+	if err != nil {
+		return "", err
 	}
-	jsonResponse(w,map[string]any{"setup_required":n==0,"authenticated":ok,"user":user})
+	key := pbkdf2SHA256(password, salt, 120000, 32)
+	return fmt.Sprintf("pbkdf2-sha256$120000$%x$%x", salt, key), nil
 }
 
-func (s *Server) authLogin(w http.ResponseWriter,r *http.Request){
-	if r.Method!=http.MethodPost{w.WriteHeader(405);return};var p struct{Username string;Password string};if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return};var id int64;var hash string;var active bool
-	err:=s.db.QueryRow("SELECT id,password_hash,is_active FROM users WHERE username=?",strings.TrimSpace(p.Username)).Scan(&id,&hash,&active);if err!=nil||!active||!verifyPassword(p.Password,hash){jsonResponseStatus(w,401,map[string]any{"error":"Неверный логин или пароль"});return};token,err:=s.createSession(id);if err!=nil{http.Error(w,err.Error(),500);return};setSessionCookie(w,token);jsonResponse(w,map[string]any{"status":"ok"})
+func verifyPassword(password, encoded string) bool {
+	p := strings.Split(encoded, "$")
+	if len(p) != 4 || p[0] != "pbkdf2-sha256" {
+		return false
+	}
+	it, err := strconv.Atoi(p[1])
+	if err != nil || it < 10000 || it > 1000000 {
+		return false
+	}
+	salt, err := hex.DecodeString(p[2])
+	if err != nil {
+		return false
+	}
+	want, err := hex.DecodeString(p[3])
+	if err != nil {
+		return false
+	}
+	got := pbkdf2SHA256(password, salt, it, len(want))
+	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-func (s *Server) authLogout(w http.ResponseWriter,r *http.Request){
-	if c,err:=r.Cookie("video_session");err==nil{sum:=sha256.Sum256([]byte(c.Value));_,_=s.db.Exec("DELETE FROM sessions WHERE token_hash=?",fmt.Sprintf("%x",sum[:]))};http.SetCookie(w,&http.Cookie{Name:"video_session",Value:"",Path:"/",HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:-1});jsonResponse(w,map[string]any{"status":"ok"})
+func (s *Server) createSession(userID int64) (string, error) {
+	b, err := randomBytes(32)
+	if err != nil {
+		return "", err
+	}
+	token := fmt.Sprintf("%x", b)
+	sum := sha256.Sum256([]byte(token))
+	_, err = s.db.Exec("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES(?,?,?)", userID, fmt.Sprintf("%x", sum[:]), time.Now().Add(sessionDuration))
+	return token, err
 }
 
-func (s *Server) authBootstrap(w http.ResponseWriter,r *http.Request){
-	if r.Method!=http.MethodPost{w.WriteHeader(405);return};var n int;if err:=s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n);err!=nil{http.Error(w,err.Error(),500);return};if n!=0{http.Error(w,"setup already completed",409);return}
-	var p struct{Username string;Password string;DisplayName string};if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return};p.Username=strings.TrimSpace(p.Username);p.DisplayName=strings.TrimSpace(p.DisplayName);if p.Username==""||len(p.Password)<8{http.Error(w,"username and password (8+ chars) are required",400);return};if p.DisplayName==""{p.DisplayName=p.Username};hash,err:=hashPassword(p.Password);if err!=nil{http.Error(w,err.Error(),500);return}
-	res,err:=s.db.Exec("INSERT INTO users(username,password_hash,display_name,all_sections,all_cameras) VALUES(?,?,?,1,1)",p.Username,hash,p.DisplayName);if err!=nil{http.Error(w,err.Error(),409);return};id,_:=res.LastInsertId();var roleID int64;if err=s.db.QueryRow("SELECT id FROM roles WHERE code='admin'").Scan(&roleID);err==nil{_,err=s.db.Exec("INSERT INTO user_roles(user_id,role_id) VALUES(?,?)",id,roleID)};if err!=nil{http.Error(w,err.Error(),500);return};token,err:=s.createSession(id);if err!=nil{http.Error(w,err.Error(),500);return};setSessionCookie(w,token);jsonResponse(w,map[string]any{"status":"ok"})
+func setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{Name: "video_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(sessionDuration.Seconds())})
 }
 
-func (s *Server) userCanViewCamera(u authUser,cameraID string)bool{
-	if u.Admin||u.AllCameras{return true}
-	var sectionID sql.NullInt64
-	if err:=s.db.QueryRow("SELECT section_id FROM cameras WHERE slug=?",cameraID).Scan(&sectionID);err!=nil{return false}
+func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	var n int
-	if err:=s.db.QueryRow("SELECT COUNT(*) FROM user_cameras uc JOIN cameras c ON c.id=uc.camera_id WHERE uc.user_id=? AND c.slug=?",u.ID,cameraID).Scan(&n);err==nil&&n>0{return true}
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	u, ok := s.currentUser(r)
+	var user any = nil
+	if ok {
+		s.refreshSession(w, r)
+		user = map[string]any{"id": u.ID, "username": u.Username, "display_name": u.DisplayName, "admin": u.Admin, "can_control": u.CanControl}
+	}
+	jsonResponse(w, map[string]any{"setup_required": n == 0, "authenticated": ok, "user": user})
+}
+
+func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	var p struct {
+		Username string
+		Password string
+	}
+	if err := decodeJSON(r, &p); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	var id int64
+	var hash string
+	var active bool
+	err := s.db.QueryRow("SELECT id,password_hash,is_active FROM users WHERE username=?", strings.TrimSpace(p.Username)).Scan(&id, &hash, &active)
+	if err != nil || !active || !verifyPassword(p.Password, hash) {
+		jsonResponseStatus(w, 401, map[string]any{"error": "Неверный логин или пароль"})
+		return
+	}
+	token, err := s.createSession(id)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	setSessionCookie(w, token)
+	jsonResponse(w, map[string]any{"status": "ok"})
+}
+
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("video_session"); err == nil {
+		sum := sha256.Sum256([]byte(c.Value))
+		_, _ = s.db.Exec("DELETE FROM sessions WHERE token_hash=?", fmt.Sprintf("%x", sum[:]))
+	}
+	http.SetCookie(w, &http.Cookie{Name: "video_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	jsonResponse(w, map[string]any{"status": "ok"})
+}
+
+func (s *Server) authBootstrap(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if n != 0 {
+		http.Error(w, "setup already completed", 409)
+		return
+	}
+	var p struct {
+		Username    string
+		Password    string
+		DisplayName string
+	}
+	if err := decodeJSON(r, &p); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	p.Username = strings.TrimSpace(p.Username)
+	p.DisplayName = strings.TrimSpace(p.DisplayName)
+	if p.Username == "" || len(p.Password) < 8 {
+		http.Error(w, "username and password (8+ chars) are required", 400)
+		return
+	}
+	if p.DisplayName == "" {
+		p.DisplayName = p.Username
+	}
+	hash, err := hashPassword(p.Password)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	res, err := s.db.Exec("INSERT INTO users(username,password_hash,display_name,all_sections,all_cameras) VALUES(?,?,?,1,1)", p.Username, hash, p.DisplayName)
+	if err != nil {
+		http.Error(w, err.Error(), 409)
+		return
+	}
+	id, _ := res.LastInsertId()
+	var roleID int64
+	if err = s.db.QueryRow("SELECT id FROM roles WHERE code='admin'").Scan(&roleID); err == nil {
+		_, err = s.db.Exec("INSERT INTO user_roles(user_id,role_id) VALUES(?,?)", id, roleID)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	token, err := s.createSession(id)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	setSessionCookie(w, token)
+	jsonResponse(w, map[string]any{"status": "ok"})
+}
+
+func (s *Server) userCanViewCamera(u authUser, cameraID string) bool {
+	if u.Admin || u.AllCameras {
+		return true
+	}
+	var sectionID sql.NullInt64
+	if err := s.db.QueryRow("SELECT section_id FROM cameras WHERE slug=?", cameraID).Scan(&sectionID); err != nil {
+		return false
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM user_cameras uc JOIN cameras c ON c.id=uc.camera_id WHERE uc.user_id=? AND c.slug=?", u.ID, cameraID).Scan(&n); err == nil && n > 0 {
+		return true
+	}
 	if sectionID.Valid {
-		_=s.db.QueryRow("SELECT COUNT(*) FROM user_sections WHERE user_id=? AND section_id=?",u.ID,sectionID.Int64).Scan(&n)
-		if n>0{return true}
+		_ = s.db.QueryRow("SELECT COUNT(*) FROM user_sections WHERE user_id=? AND section_id=?", u.ID, sectionID.Int64).Scan(&n)
+		if n > 0 {
+			return true
+		}
 	}
 	return false
 }
 
-type userPayload struct{Username string;Password string;DisplayName string;Role string;Scope string;SectionIDs []int64;CameraIDs []int64;Active *bool}
-
-func (s *Server) usersAPI(w http.ResponseWriter,r *http.Request){
-	u,ok:=s.requireAuth(w,r);if !ok{return};if !u.Admin{http.Error(w,"forbidden",403);return};switch r.Method{case http.MethodGet:s.listUsers(w,r);case http.MethodPost:s.createUser(w,r);default:w.WriteHeader(405)}
+type userPayload struct {
+	Username    string
+	Password    string
+	DisplayName string
+	Role        string
+	Scope       string
+	SectionIDs  []int64
+	CameraIDs   []int64
+	Active      *bool
 }
 
-func (s *Server) listUsers(w http.ResponseWriter,r *http.Request){
-	rows,err:=s.db.Query("SELECT u.id,u.username,u.display_name,u.is_active,u.all_sections,u.all_cameras,COALESCE((SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=u.id ORDER BY r.code LIMIT 1),'viewer') FROM users u ORDER BY u.username");if err!=nil{http.Error(w,err.Error(),500);return};defer rows.Close();out:=[]any{}
-	for rows.Next(){var id int64;var username,name,role string;var active,allSec,allCam bool;if err:=rows.Scan(&id,&username,&name,&active,&allSec,&allCam,&role);err!=nil{http.Error(w,err.Error(),500);return};scope:="selected";if allCam{scope="all_cameras"}else if allSec{scope="section"};out=append(out,map[string]any{"id":id,"username":username,"display_name":name,"active":active,"role":role,"scope":scope})};jsonResponse(w,out)
-}
-
-func (s *Server) userDetails(w http.ResponseWriter,id int64){
-	var username,name,role string;var active,allSec,allCam bool;if err:=s.db.QueryRow("SELECT username,display_name,is_active,all_sections,all_cameras FROM users WHERE id=?",id).Scan(&username,&name,&active,&allSec,&allCam);err!=nil{http.Error(w,"user not found",404);return};role="viewer";_=s.db.QueryRow("SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=? ORDER BY r.code LIMIT 1",id).Scan(&role);scope:="selected";if allCam{scope="all_cameras"}else if allSec{scope="section"};sectionIDs:=[]int64{};cameraIDs:=[]int64{}
-	rows,_:=s.db.Query("SELECT section_id FROM user_sections WHERE user_id=?",id);if rows!=nil{for rows.Next(){var x int64;_=rows.Scan(&x);sectionIDs=append(sectionIDs,x)};rows.Close()};rows,_=s.db.Query("SELECT camera_id FROM user_cameras WHERE user_id=?",id);if rows!=nil{for rows.Next(){var x int64;_=rows.Scan(&x);cameraIDs=append(cameraIDs,x)};rows.Close()}
-	jsonResponse(w,map[string]any{"username":username,"display_name":name,"active":active,"role":role,"scope":scope,"section_ids":sectionIDs,"camera_ids":cameraIDs})
-}
-
-func (s *Server) createUser(w http.ResponseWriter,r *http.Request){var p userPayload;if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return};if err:=s.saveUser(0,p);err!=nil{http.Error(w,err.Error(),400);return};jsonResponse(w,map[string]any{"status":"ok"})}
-
-func (s *Server) userAction(w http.ResponseWriter,r *http.Request){
-	u,ok:=s.requireAuth(w,r);if !ok{return};if !u.Admin{http.Error(w,"forbidden",403);return};id,err:=strconv.ParseInt(strings.TrimPrefix(r.URL.Path,"/api/users/"),10,64);if err!=nil||id<=0{http.Error(w,"invalid user id",400);return}
-	switch r.Method{case http.MethodGet:s.userDetails(w,id);case http.MethodPut:var p userPayload;if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return};if err:=s.saveUser(id,p);err!=nil{http.Error(w,err.Error(),400);return};jsonResponse(w,map[string]any{"status":"ok"});case http.MethodDelete:if id==u.ID{http.Error(w,"cannot delete current user",409);return};_,err=s.db.Exec("DELETE FROM users WHERE id=?",id);if err!=nil{http.Error(w,err.Error(),500);return};jsonResponse(w,map[string]any{"status":"ok"});default:w.WriteHeader(405)}
-}
-
-func (s *Server) saveUser(id int64,p userPayload)error{
-	p.Username=strings.TrimSpace(p.Username);p.DisplayName=strings.TrimSpace(p.DisplayName);if p.Username==""||p.DisplayName==""{return fmt.Errorf("username and display name are required")};if id==0&&len(p.Password)<8{return fmt.Errorf("password must contain at least 8 characters")};if p.Role!="admin"&&p.Role!="operator"&&p.Role!="viewer"{p.Role="viewer"};if p.Scope!="all_cameras"&&p.Scope!="section"&&p.Scope!="selected"&&p.Scope!="none"{p.Scope="selected"};active:=true;if p.Active!=nil{active=*p.Active};hash:="";var err error;if p.Password!=""{hash,err=hashPassword(p.Password);if err!=nil{return err}}
-	tx,err:=s.db.Begin();if err!=nil{return err};defer tx.Rollback()
-	if id==0{if hash==""{return fmt.Errorf("password is required")};res,e:=tx.Exec("INSERT INTO users(username,password_hash,display_name,is_active,all_sections,all_cameras) VALUES(?,?,?,?,?,?)",p.Username,hash,p.DisplayName,active,p.Scope=="section",p.Scope=="all_cameras");if e!=nil{return e};id,_=res.LastInsertId()}else{if hash!=""{_,err=tx.Exec("UPDATE users SET username=?,password_hash=?,display_name=?,is_active=?,all_sections=?,all_cameras=? WHERE id=?",p.Username,hash,p.DisplayName,active,p.Scope=="section",p.Scope=="all_cameras",id)}else{_,err=tx.Exec("UPDATE users SET username=?,display_name=?,is_active=?,all_sections=?,all_cameras=? WHERE id=?",p.Username,p.DisplayName,active,p.Scope=="section",p.Scope=="all_cameras",id)};if err!=nil{return err}}
-	if _,err=tx.Exec("DELETE FROM user_roles WHERE user_id=?",id);err!=nil{return err};var roleID int64;if err=tx.QueryRow("SELECT id FROM roles WHERE code=?",p.Role).Scan(&roleID);err!=nil{return err};if _,err=tx.Exec("INSERT INTO user_roles(user_id,role_id) VALUES(?,?)",id,roleID);err!=nil{return err};if _,err=tx.Exec("DELETE FROM user_sections WHERE user_id=?",id);err!=nil{return err};if _,err=tx.Exec("DELETE FROM user_cameras WHERE user_id=?",id);err!=nil{return err}
-	if p.Scope=="section"{for _,sid:=range p.SectionIDs{if _,err=tx.Exec("INSERT IGNORE INTO user_sections(user_id,section_id) VALUES(?,?)",id,sid);err!=nil{return err}}};if p.Scope=="selected"{for _,cid:=range p.CameraIDs{if _,err=tx.Exec("INSERT IGNORE INTO user_cameras(user_id,camera_id) VALUES(?,?)",id,cid);err!=nil{return err}}};return tx.Commit()
-}
-
-
-func (s *Server) configAPI(w http.ResponseWriter,r *http.Request){
-	u,ok:=s.requireAuth(w,r);if !ok{return}
-	if !u.Admin{http.Error(w,"forbidden",403);return}
-	switch r.Method{
+func (s *Server) usersAPI(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !u.Admin {
+		http.Error(w, "forbidden", 403)
+		return
+	}
+	switch r.Method {
 	case http.MethodGet:
-		jsonResponse(w,map[string]any{"archive_dir":s.cfg.ArchiveDir,"archive_mount":s.cfg.ArchiveMount,"segment_seconds":s.cfg.SegmentSeconds,"motion_post_seconds":s.cfg.MotionPostSeconds})
+		s.listUsers(w, r)
+	case http.MethodPost:
+		s.createUser(w, r)
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query("SELECT u.id,u.username,u.display_name,u.is_active,u.all_sections,u.all_cameras,COALESCE((SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=u.id ORDER BY r.code LIMIT 1),'viewer') FROM users u ORDER BY u.username")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer rows.Close()
+	out := []any{}
+	for rows.Next() {
+		var id int64
+		var username, name, role string
+		var active, allSec, allCam bool
+		if err := rows.Scan(&id, &username, &name, &active, &allSec, &allCam, &role); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		scope := "selected"
+		if allCam {
+			scope = "all_cameras"
+		} else if allSec {
+			scope = "section"
+		}
+		out = append(out, map[string]any{"id": id, "username": username, "display_name": name, "active": active, "role": role, "scope": scope})
+	}
+	jsonResponse(w, out)
+}
+
+func (s *Server) userDetails(w http.ResponseWriter, id int64) {
+	var username, name, role string
+	var active, allSec, allCam bool
+	if err := s.db.QueryRow("SELECT username,display_name,is_active,all_sections,all_cameras FROM users WHERE id=?", id).Scan(&username, &name, &active, &allSec, &allCam); err != nil {
+		http.Error(w, "user not found", 404)
+		return
+	}
+	role = "viewer"
+	_ = s.db.QueryRow("SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=? ORDER BY r.code LIMIT 1", id).Scan(&role)
+	scope := "selected"
+	if allCam {
+		scope = "all_cameras"
+	} else if allSec {
+		scope = "section"
+	}
+	sectionIDs := []int64{}
+	cameraIDs := []int64{}
+	rows, _ := s.db.Query("SELECT section_id FROM user_sections WHERE user_id=?", id)
+	if rows != nil {
+		for rows.Next() {
+			var x int64
+			_ = rows.Scan(&x)
+			sectionIDs = append(sectionIDs, x)
+		}
+		rows.Close()
+	}
+	rows, _ = s.db.Query("SELECT camera_id FROM user_cameras WHERE user_id=?", id)
+	if rows != nil {
+		for rows.Next() {
+			var x int64
+			_ = rows.Scan(&x)
+			cameraIDs = append(cameraIDs, x)
+		}
+		rows.Close()
+	}
+	jsonResponse(w, map[string]any{"username": username, "display_name": name, "active": active, "role": role, "scope": scope, "section_ids": sectionIDs, "camera_ids": cameraIDs})
+}
+
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
+	var p userPayload
+	if err := decodeJSON(r, &p); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if err := s.saveUser(0, p); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	jsonResponse(w, map[string]any{"status": "ok"})
+}
+
+func (s *Server) userAction(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !u.Admin {
+		http.Error(w, "forbidden", 403)
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/users/"), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "invalid user id", 400)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s.userDetails(w, id)
 	case http.MethodPut:
-		var p struct{ArchiveDir string `json:"archive_dir"`;ArchiveMount string `json:"archive_mount"`;SegmentSeconds int `json:"segment_seconds"`;MotionPostSeconds int `json:"motion_post_seconds"`}
-		if err:=decodeJSON(r,&p);err!=nil{http.Error(w,err.Error(),400);return}
-		p.ArchiveDir=strings.TrimSpace(p.ArchiveDir)
-		p.ArchiveMount=strings.TrimSpace(p.ArchiveMount)
-		if p.ArchiveDir==""||p.ArchiveMount==""{http.Error(w,"archive_dir and archive_mount are required",400);return}
-		if p.SegmentSeconds<30{p.SegmentSeconds=30}
-		if p.SegmentSeconds>900{p.SegmentSeconds=900}
-		if p.MotionPostSeconds<0{p.MotionPostSeconds=0}
-		s.cfg.ArchiveDir=p.ArchiveDir;s.cfg.ArchiveMount=p.ArchiveMount;s.cfg.SegmentSeconds=p.SegmentSeconds;s.cfg.MotionPostSeconds=p.MotionPostSeconds
-		data,err:=json.MarshalIndent(s.cfg,"","  ");if err!=nil{http.Error(w,err.Error(),500);return}
-		if err=os.WriteFile("config.json",append(data,'\n'),0644);err!=nil{http.Error(w,err.Error(),500);return}
-		jsonResponse(w,map[string]any{"status":"ok","archive_dir":s.cfg.ArchiveDir,"archive_mount":s.cfg.ArchiveMount,"segment_seconds":s.cfg.SegmentSeconds,"motion_post_seconds":s.cfg.MotionPostSeconds})
-	default:w.WriteHeader(405)
+		var p userPayload
+		if err := decodeJSON(r, &p); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if err := s.saveUser(id, p); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonResponse(w, map[string]any{"status": "ok"})
+	case http.MethodDelete:
+		if id == u.ID {
+			http.Error(w, "cannot delete current user", 409)
+			return
+		}
+		_, err = s.db.Exec("DELETE FROM users WHERE id=?", id)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		jsonResponse(w, map[string]any{"status": "ok"})
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+func (s *Server) saveUser(id int64, p userPayload) error {
+	p.Username = strings.TrimSpace(p.Username)
+	p.DisplayName = strings.TrimSpace(p.DisplayName)
+	if p.Username == "" || p.DisplayName == "" {
+		return fmt.Errorf("username and display name are required")
+	}
+	if id == 0 && len(p.Password) < 8 {
+		return fmt.Errorf("password must contain at least 8 characters")
+	}
+	if p.Role != "admin" && p.Role != "operator" && p.Role != "viewer" {
+		p.Role = "viewer"
+	}
+	if p.Scope != "all_cameras" && p.Scope != "section" && p.Scope != "selected" && p.Scope != "none" {
+		p.Scope = "selected"
+	}
+	active := true
+	if p.Active != nil {
+		active = *p.Active
+	}
+	hash := ""
+	var err error
+	if p.Password != "" {
+		hash, err = hashPassword(p.Password)
+		if err != nil {
+			return err
+		}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if id == 0 {
+		if hash == "" {
+			return fmt.Errorf("password is required")
+		}
+		res, e := tx.Exec("INSERT INTO users(username,password_hash,display_name,is_active,all_sections,all_cameras) VALUES(?,?,?,?,?,?)", p.Username, hash, p.DisplayName, active, p.Scope == "section", p.Scope == "all_cameras")
+		if e != nil {
+			return e
+		}
+		id, _ = res.LastInsertId()
+	} else {
+		if hash != "" {
+			_, err = tx.Exec("UPDATE users SET username=?,password_hash=?,display_name=?,is_active=?,all_sections=?,all_cameras=? WHERE id=?", p.Username, hash, p.DisplayName, active, p.Scope == "section", p.Scope == "all_cameras", id)
+		} else {
+			_, err = tx.Exec("UPDATE users SET username=?,display_name=?,is_active=?,all_sections=?,all_cameras=? WHERE id=?", p.Username, p.DisplayName, active, p.Scope == "section", p.Scope == "all_cameras", id)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec("DELETE FROM user_roles WHERE user_id=?", id); err != nil {
+		return err
+	}
+	var roleID int64
+	if err = tx.QueryRow("SELECT id FROM roles WHERE code=?", p.Role).Scan(&roleID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT INTO user_roles(user_id,role_id) VALUES(?,?)", id, roleID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM user_sections WHERE user_id=?", id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM user_cameras WHERE user_id=?", id); err != nil {
+		return err
+	}
+	if p.Scope == "section" {
+		for _, sid := range p.SectionIDs {
+			if _, err = tx.Exec("INSERT IGNORE INTO user_sections(user_id,section_id) VALUES(?,?)", id, sid); err != nil {
+				return err
+			}
+		}
+	}
+	if p.Scope == "selected" {
+		for _, cid := range p.CameraIDs {
+			if _, err = tx.Exec("INSERT IGNORE INTO user_cameras(user_id,camera_id) VALUES(?,?)", id, cid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Server) configAPI(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !u.Admin {
+		http.Error(w, "forbidden", 403)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		jsonResponse(w, map[string]any{"archive_dir": s.cfg.ArchiveDir, "archive_mount": s.cfg.ArchiveMount, "segment_seconds": s.cfg.SegmentSeconds, "motion_post_seconds": s.cfg.MotionPostSeconds})
+	case http.MethodPut:
+		var p struct {
+			ArchiveDir        string `json:"archive_dir"`
+			ArchiveMount      string `json:"archive_mount"`
+			SegmentSeconds    int    `json:"segment_seconds"`
+			MotionPostSeconds int    `json:"motion_post_seconds"`
+		}
+		if err := decodeJSON(r, &p); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		p.ArchiveDir = strings.TrimSpace(p.ArchiveDir)
+		p.ArchiveMount = strings.TrimSpace(p.ArchiveMount)
+		if p.ArchiveDir == "" || p.ArchiveMount == "" {
+			http.Error(w, "archive_dir and archive_mount are required", 400)
+			return
+		}
+		if p.SegmentSeconds < 30 {
+			p.SegmentSeconds = 30
+		}
+		if p.SegmentSeconds > 900 {
+			p.SegmentSeconds = 900
+		}
+		if p.MotionPostSeconds < 0 {
+			p.MotionPostSeconds = 0
+		}
+		s.cfg.ArchiveDir = p.ArchiveDir
+		s.cfg.ArchiveMount = p.ArchiveMount
+		s.cfg.SegmentSeconds = p.SegmentSeconds
+		s.cfg.MotionPostSeconds = p.MotionPostSeconds
+		data, err := json.MarshalIndent(s.cfg, "", "  ")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if err = os.WriteFile("config.json", append(data, '\n'), 0644); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		jsonResponse(w, map[string]any{"status": "ok", "archive_dir": s.cfg.ArchiveDir, "archive_mount": s.cfg.ArchiveMount, "segment_seconds": s.cfg.SegmentSeconds, "motion_post_seconds": s.cfg.MotionPostSeconds})
+	default:
+		w.WriteHeader(405)
 	}
 }
 
@@ -1811,7 +2583,10 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		}
 		info, err := os.Stat(target)
 		if err != nil {
-			if os.IsNotExist(err) { http.NotFound(w, r); return }
+			if os.IsNotExist(err) {
+				http.NotFound(w, r)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1820,7 +2595,10 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 		f, err := os.Open(target)
-		if err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		defer f.Close()
 		w.Header().Set("Content-Type", "video/mp4")
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
@@ -1828,7 +2606,9 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 	}
 
 	date := strings.TrimSpace(r.URL.Query().Get("date"))
-	if date == "" { date = time.Now().Format("2006-01-02") }
+	if date == "" {
+		date = time.Now().Format("2006-01-02")
+	}
 	if _, err := time.Parse("2006-01-02", date); err != nil {
 		http.Error(w, "date must be YYYY-MM-DD", http.StatusBadRequest)
 		return
@@ -1847,16 +2627,20 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 
 	items := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
+		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" {
+			continue
+		}
 		info, err := entry.Info()
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		started := info.ModTime().UTC().Format(time.RFC3339)
 		relPath := filepath.Join(date, entry.Name())
 		items = append(items, map[string]any{
-			"name": entry.Name(),
-			"file": relPath,
-			"url": "/api/cameras/" + url.PathEscape(id) + "/archive?file=" + url.QueryEscape(relPath),
-			"size": info.Size(),
+			"name":    entry.Name(),
+			"file":    relPath,
+			"url":     "/api/cameras/" + url.PathEscape(id) + "/archive?file=" + url.QueryEscape(relPath),
+			"size":    info.Size(),
 			"started": started,
 		})
 	}
