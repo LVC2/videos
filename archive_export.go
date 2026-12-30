@@ -24,8 +24,9 @@ type archiveClip struct {
 	relative   string
 	start      float64
 	offset     float64
-	duration   float64
-	modTime    time.Time
+	duration         float64
+	segmentDuration  float64
+	modTime           time.Time
 }
 
 func archiveClipWindow(segmentStart, segmentDuration, requestedStart, requestedEnd float64) (offset, duration float64, ok bool) {
@@ -104,7 +105,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 		if !ok { continue }
 		clips = append(clips, archiveClip{
 			name: entry.Name(), relative: filepath.Join(dayDir, entry.Name()),
-			start: start, offset: offset, duration: clipDuration, modTime: info.ModTime(),
+			start: start, offset: offset, duration: clipDuration, segmentDuration: duration, modTime: info.ModTime(),
 		})
 	}
 	if len(clips) == 0 {
@@ -113,7 +114,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 	slicesSortArchiveClips(clips)
 	needsFFmpeg := false
 	for _, clip := range clips {
-		if clip.offset > 0.001 || clip.duration < (clip.duration+clip.offset)-0.001 {
+		if clip.offset > 0.001 || clip.duration < clip.segmentDuration-0.001 {
 			needsFFmpeg = true
 			break
 		}
