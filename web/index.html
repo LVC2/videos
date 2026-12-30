@@ -480,6 +480,7 @@
                 <span>{{formatBytes(archiveSelectedSegment.size)}}</span>
                 <button class="btn" @click="playArchive(archiveSelectedSegment)">▶ Воспроизвести</button>
               </div>
+              <div class="muted" style="margin-top:9px">В ZIP попадут целые MP4-сегменты, пересекающие выделенный интервал. Внутренняя обрезка видео по секундам пока не выполняется.</div>
               <div class="archive-actions">
                 <button class="btn" @click="selectArchiveDay">Выбрать весь день</button>
                 <button class="btn primary" :disabled="!archiveSelection || archiveBusy" @click="downloadArchive(false)">Скачать выбранный период (ZIP)</button>
@@ -594,8 +595,8 @@ archiveSegmentTitle(segment){const start=this.archiveSegmentStart(segment);const
 formatArchiveTime(seconds){const value=Math.max(0,Math.min(86400,Math.floor(Number(seconds)||0)));if(value===86400)return '24:00';return String(Math.floor(value/3600)).padStart(2,'0')+':'+String(Math.floor(value%3600/60)).padStart(2,'0')+':'+String(value%60).padStart(2,'0')},
 formatArchiveDuration(seconds){const value=Math.max(0,Math.floor(Number(seconds)||0));return String(Math.floor(value/3600)).padStart(2,'0')+':'+String(Math.floor(value%3600/60)).padStart(2,'0')+':'+String(value%60).padStart(2,'0')},
 archivePointerSecond(event){const track=this.$refs.archiveTrack;if(!track)return 0;const rect=track.getBoundingClientRect();const ratio=Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width));return Math.round(ratio*86400)},
-beginArchiveSelection(event){if(event.button!==0)return;this.archiveDragStart=this.archivePointerSecond(event);this.archiveDragMoved=false;try{event.currentTarget.setPointerCapture(event.pointerId)}catch(e){}},
-moveArchiveSelection(event){if(this.archiveDragStart===null)return;const current=this.archivePointerSecond(event);if(Math.abs(current-this.archiveDragStart)>=15)this.archiveDragMoved=true;if(this.archiveDragMoved){const start=Math.min(this.archiveDragStart,current),end=Math.max(this.archiveDragStart,current);this.archiveSelection={start,end:Math.max(start+1,end)}}},
+beginArchiveSelection(event){if(event.button!==0)return;this.archiveDragStart=this.archivePointerSecond(event);this.archiveDragMoved=false},
+moveArchiveSelection(event){if(this.archiveDragStart===null)return;const current=this.archivePointerSecond(event);if(Math.abs(current-this.archiveDragStart)>=15&&!this.archiveDragMoved){this.archiveDragMoved=true;try{event.currentTarget.setPointerCapture(event.pointerId)}catch(e){}}if(this.archiveDragMoved){const start=Math.min(this.archiveDragStart,current),end=Math.max(this.archiveDragStart,current);this.archiveSelection={start,end:Math.max(start+1,end)}}},
 endArchiveSelection(event){if(this.archiveDragStart===null)return;const current=this.archivePointerSecond(event);if(this.archiveDragMoved){const start=Math.min(this.archiveDragStart,current),end=Math.max(this.archiveDragStart,current);this.archiveSelection={start,end:Math.max(start+1,end)}}this.archiveDragStart=null;this.archiveDragMoved=false},
 cancelArchiveSelection(){this.archiveDragStart=null;this.archiveDragMoved=false},
 selectArchiveDay(){this.archiveSelection={start:0,end:86400}},
