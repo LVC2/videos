@@ -590,8 +590,8 @@ formatBytes(n){const v=Number(n)||0;if(v<1024)return v+' Б';if(v<1024*1024)retu
 async loadArchive(){if(!this.archiveCameraId)return;try{this.archiveBusy=true;this.archiveError='';this.archiveSelectedUrl='';const d=await this.api('/api/cameras/'+encodeURIComponent(this.archiveCameraId)+'/archive?date='+encodeURIComponent(this.archiveDate));this.archiveSegments=d.items||[];if(d.storage_mounted===false)this.archiveError=d.error||'Архивное хранилище не подключено';}catch(e){this.archiveSegments=[];this.archiveError=e.message}finally{this.archiveBusy=false}},
 playArchive(segment){this.archiveSelectedUrl=segment.url},
 archiveSegmentStart(segment){const d=new Date(segment.started||0);return Number.isNaN(d.getTime())?0:(d.getHours()*3600+d.getMinutes()*60+d.getSeconds())},
-archiveSegmentStyle(segment){const start=this.archiveSegmentStart(segment);const duration=Number(this.config.segment_seconds)||300;const left=Math.max(0,Math.min(99.9,start/86400*100));const width=Math.max(.18,Math.min(100-left,duration/86400*100));return {left:left+'%',width:width+'%'}},
-archiveSegmentTitle(segment){const start=this.archiveSegmentStart(segment);const duration=Number(this.config.segment_seconds)||300;return this.formatArchiveTime(start)+' – '+this.formatArchiveTime(Math.min(86400,start+duration))+' · '+segment.name+' · '+this.formatBytes(segment.size)},
+archiveSegmentStyle(segment){const start=this.archiveSegmentStart(segment);const duration=Number(segment.duration_seconds)||Number(this.config.segment_seconds)||300;const left=Math.max(0,Math.min(99.9,start/86400*100));const width=Math.max(.18,Math.min(100-left,duration/86400*100));return {left:left+'%',width:width+'%'}},
+archiveSegmentTitle(segment){const start=this.archiveSegmentStart(segment);const duration=Number(segment.duration_seconds)||Number(this.config.segment_seconds)||300;return this.formatArchiveTime(start)+' – '+this.formatArchiveTime(Math.min(86400,start+duration))+' · '+segment.name+' · '+this.formatBytes(segment.size)},
 formatArchiveTime(seconds){const value=Math.max(0,Math.min(86400,Math.floor(Number(seconds)||0)));if(value===86400)return '24:00';return String(Math.floor(value/3600)).padStart(2,'0')+':'+String(Math.floor(value%3600/60)).padStart(2,'0')+':'+String(value%60).padStart(2,'0')},
 formatArchiveDuration(seconds){const value=Math.max(0,Math.floor(Number(seconds)||0));return String(Math.floor(value/3600)).padStart(2,'0')+':'+String(Math.floor(value%3600/60)).padStart(2,'0')+':'+String(value%60).padStart(2,'0')},
 archivePointerSecond(event){const track=this.$refs.archiveTrack;if(!track)return 0;const rect=track.getBoundingClientRect();const ratio=Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width));return Math.round(ratio*86400)},
@@ -798,7 +798,7 @@ computed:{
     const sorted=this.archiveTimelineSegments;
     const start=new Date(sorted[0].started||0),end=new Date(sorted[sorted.length-1].started||0);
     if(Number.isNaN(start.getTime())||Number.isNaN(end.getTime()))return '';
-    return start.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})+'–'+new Date(end.getTime()+(Number(this.config.segment_seconds)||300)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+    return start.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})+'–'+new Date(end.getTime()+(Number(sorted[sorted.length-1].duration_seconds)||Number(this.config.segment_seconds)||300)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
   },
   alerts(){
     return this.sectionCameras.filter(c=>!c.running||!c.stream_ok).map(c=>({
