@@ -2075,7 +2075,7 @@ func (s *Server) openArchiveTempFile(path string) (*os.File, func(bool) error, e
 		return nil, nil, fmt.Errorf("archive filename is invalid")
 	}
 	var tempName string
-	var fileFD int
+	fileFD := -1
 	for attempt := 0; attempt < 5; attempt++ {
 		var suffix [8]byte
 		if _, err := rand.Read(suffix[:]); err != nil {
@@ -2092,7 +2092,7 @@ func (s *Server) openArchiveTempFile(path string) (*os.File, func(bool) error, e
 			return nil, nil, fmt.Errorf("create temporary archive segment: %w", err)
 		}
 	}
-	if fileFD == 0 {
+	if fileFD < 0 {
 		closeFDs()
 		return nil, nil, fmt.Errorf("could not allocate a unique temporary archive filename")
 	}
