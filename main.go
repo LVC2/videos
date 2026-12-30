@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	dac "github.com/Snawoot/go-http-digest-auth-client"
@@ -1872,7 +1873,7 @@ func (s *Server) recordSegment(parent context.Context, camera Camera, path strin
 		return err
 	}
 
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	f, err := s.openArchiveFile(path)
 	if err != nil {
 		return err
 	}
@@ -1930,25 +1931,133 @@ func (s *Server) archiveReady() error {
 }
 
 func isMountPoint(path string) (bool, error) {
+	id, err := mountIDForPath(path)
+	return id != 0, err
+}
+
+// mountIDForPath returns the Linux mount ID for an exact mount point.
+func mountIDForPath(path string) (string, error) {
 	path, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
 			continue
 		}
-		mountPoint := decodeMountInfoPath(fields[4])
-		if mountPoint == path {
-			return true, nil
+		if decodeMountInfoPath(fields[4]) == path {
+			return fields[0], nil
 		}
 	}
-	return false, nil
+	return "", nil
+}
+
+// mountIDForFD identifies the mount holding an already-open directory.
+// Keeping that directory descriptor open prevents a later SMB unmount from
+// redirecting writes into the local directory underneath the mount point.
+func mountIDForFD(fd int) (string, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "mnt_id:" {
+			return fields[1], nil
+		}
+	}
+	return "", fmt.Errorf("mount ID is missing from fdinfo for descriptor %d", fd)
+}
+
+// openArchiveFile creates and opens a segment relative to an anchored archive
+// mount. It never resolves the destination again from the process root.
+func (s *Server) openArchiveFile(path string) (*os.File, error) {
+	if err := s.archiveReady(); err != nil {
+		return nil, err
+	}
+
+	mount, err := filepath.Abs(filepath.Clean(strings.TrimSpace(s.cfg.ArchiveMount)))
+	if err != nil {
+		return nil, err
+	}
+	archiveDir, err := filepath.Abs(filepath.Clean(strings.TrimSpace(s.cfg.ArchiveDir)))
+	if err != nil {
+		return nil, err
+	}
+	target, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return nil, err
+	}
+	archiveRel, err := filepath.Rel(mount, archiveDir)
+	if err != nil || !filepath.IsLocal(archiveRel) {
+		return nil, fmt.Errorf("archive directory is outside archive mount")
+	}
+	targetRel, err := filepath.Rel(archiveDir, target)
+	if err != nil || !filepath.IsLocal(targetRel) || targetRel == "." {
+		return nil, fmt.Errorf("archive file is outside archive directory")
+	}
+
+	rootFD, err := syscall.Open(mount, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open archive mount: %w", err)
+	}
+	currentFD := rootFD
+	defer func() {
+		if currentFD >= 0 {
+			_ = syscall.Close(currentFD)
+		}
+	}()
+
+	fdMountID, err := mountIDForFD(rootFD)
+	if err != nil {
+		return nil, err
+	}
+	pathMountID, err := mountIDForPath(mount)
+	if err != nil {
+		return nil, err
+	}
+	if pathMountID == "" || fdMountID != pathMountID {
+		return nil, fmt.Errorf("archive mount changed while opening destination")
+	}
+
+	directories := strings.Split(filepath.Clean(filepath.Join(archiveRel, filepath.Dir(targetRel))), string(os.PathSeparator))
+	for _, part := range directories {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return nil, fmt.Errorf("archive path contains parent traversal")
+		}
+		nextFD, openErr := syscall.Openat(currentFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		if openErr == syscall.ENOENT {
+			if mkdirErr := syscall.Mkdirat(currentFD, part, 0755); mkdirErr != nil && mkdirErr != syscall.EEXIST {
+				return nil, fmt.Errorf("create archive directory %q: %w", part, mkdirErr)
+			}
+			nextFD, openErr = syscall.Openat(currentFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		}
+		if openErr != nil {
+			return nil, fmt.Errorf("open archive directory %q: %w", part, openErr)
+		}
+		if currentFD != rootFD {
+			_ = syscall.Close(currentFD)
+		}
+		currentFD = nextFD
+	}
+
+	filename := filepath.Base(targetRel)
+	if filename == "." || filename == string(os.PathSeparator) || filename == "" {
+		return nil, fmt.Errorf("archive filename is invalid")
+	}
+	fileFD, err := syscall.Openat(currentFD, filename, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("open archive segment: %w", err)
+	}
+	return os.NewFile(uintptr(fileFD), target), nil
 }
 
 func decodeMountInfoPath(value string) string {
