@@ -2752,7 +2752,7 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	if err := s.archiveReady(); err != nil {
-		if r.URL.Query().Get("file") == "" {
+		if r.URL.Query().Get("file") == "" && r.URL.Query().Get("download") != "1" {
 			jsonResponse(w, map[string]any{"storage_mounted": false, "date": strings.TrimSpace(r.URL.Query().Get("date")), "items": []any{}, "error": err.Error()})
 			return
 		}
