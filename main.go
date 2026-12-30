@@ -1932,7 +1932,7 @@ func (s *Server) archiveReady() error {
 
 func isMountPoint(path string) (bool, error) {
 	id, err := mountIDForPath(path)
-	return id != 0, err
+	return id != "", err
 }
 
 // mountIDForPath returns the Linux mount ID for an exact mount point.
