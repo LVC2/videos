@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 // mp4Duration reads the movie header (mvhd) from an ISO-BMFF/MP4 file.
@@ -103,4 +106,18 @@ func mp4MovieHeaderDuration(file io.ReaderAt, payloadOffset, payloadSize int64) 
 		cursor += size
 	}
 	return 0, fmt.Errorf("MP4 mvhd atom not found")
+}
+
+// archiveMP4Metadata returns the actual movie duration and start time encoded
+// by the recorder's filename. The file is opened through the verified SMB mount.
+func (s *Server) archiveMP4Metadata(relative, date, name string) (os.FileInfo, time.Time, float64, error) {
+	file, info, err := s.openArchiveReadFile(relative)
+	if err != nil { return nil, time.Time{}, 0, err }
+	defer file.Close()
+	clock := strings.TrimSuffix(name, filepath.Ext(name))
+	startedAt, err := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
+	if err != nil { return nil, time.Time{}, 0, fmt.Errorf("invalid archive segment timestamp %q: %w", name, err) }
+	duration, err := mp4Duration(file, info.Size())
+	if err != nil { return nil, time.Time{}, 0, fmt.Errorf("read duration for %q: %w", name, err) }
+	return info, startedAt, duration, nil
 }
