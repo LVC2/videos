@@ -35,3 +35,23 @@ func TestFormatArchiveClock(t *testing.T) {
 		t.Fatalf("formatArchiveClock = %q, want 01-01-01.234", got)
 	}
 }
+
+func TestArchiveClipNeedsTrim(t *testing.T) {
+	tests := []struct {
+		name string
+		offset, duration, segmentDuration float64
+		want bool
+	}{
+		{"full segment", 0, 300, 300, false},
+		{"partial beginning", 12.5, 287.5, 300, true},
+		{"partial ending", 0, 250, 300, true},
+		{"small timestamp rounding", 0.0005, 299.9995, 300, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := archiveClipNeedsTrim(tt.offset, tt.duration, tt.segmentDuration); got != tt.want {
+				t.Fatalf("archiveClipNeedsTrim = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
