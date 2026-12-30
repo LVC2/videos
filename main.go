@@ -1973,6 +1973,16 @@ func mountIDForFD(fd int) (string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
 	if err != nil {
 		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "mnt_id:" {
+			return fields[1], nil
+		}
+	}
+	return "", fmt.Errorf("mount ID is missing from fdinfo for descriptor %d", fd)
+}
+
 // openArchiveTempFile creates a temporary segment relative to an anchored
 // archive directory descriptor. The returned publish function either atomically
 // renames the completed file into place or removes the incomplete temporary.
