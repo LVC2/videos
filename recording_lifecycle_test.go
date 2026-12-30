@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func newLifecycleTestServer(t *testing.T) (*Server, func()) {
+func newLifecycleTestServer(t *testing.T) (*Server, string, func()) {
 	t.Helper()
 
 	go2rtc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,14 +37,14 @@ func newLifecycleTestServer(t *testing.T) (*Server, func()) {
 		cameraHTTP.Close()
 		go2rtc.Close()
 	}
-	return s, cleanup
+	return s, cameraHTTP.Listener.Addr().String(), cleanup
 }
 
-func lifecycleTestCamera(id string) Camera {
+func lifecycleTestCamera(id, ip string) Camera {
 	return Camera{
 		ID: id,
 		Name: "Test camera",
-		IP: cameraHTTP.Listener.Addr().String(),
+		IP: ip,
 		RTSP: "rtsp://127.0.0.1:554/Streaming/Channels/101",
 		Enabled: true,
 		SourceType: "ip",
@@ -70,10 +70,10 @@ func waitForLifecycle(t *testing.T, s *Server, id string, want bool) *background
 }
 
 func TestSyncBackgroundCamerasStartsEnabledIPWithoutViewing(t *testing.T) {
-	s, cleanup := newLifecycleTestServer(t)
+	s, cameraIP, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
-	camera := lifecycleTestCamera("front-door")
+	camera := lifecycleTestCamera("front-door", cameraIP)
 	s.syncBackgroundCameras([]Camera{camera})
 
 	runtime := waitForLifecycle(t, s, camera.ID, true)
@@ -151,7 +151,7 @@ func TestSyncBackgroundCamerasSkipsDVR(t *testing.T) {
 	s, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
-	camera := lifecycleTestCamera("dvr-channel")
+	camera := lifecycleTestCamera("dvr-channel", cameraIP)
 	camera.SourceType = "dvr"
 	s.syncBackgroundCameras([]Camera{camera})
 
