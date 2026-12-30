@@ -80,9 +80,6 @@ func (b *cappedBuffer) String() string {
 // reads each source through an already-open descriptor anchored to the verified
 // TrueNAS mount; only temporary export artifacts are written to local temp.
 func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string, entries []os.DirEntry, requestedStart, requestedEnd float64) (*os.File, string, error) {
-	if _, err := exec.LookPath(s.archiveFFmpegPath()); err != nil {
-		return nil, "", fmt.Errorf("FFmpeg не найден (%s): установите FFmpeg или задайте VIDEOS_FFMPEG_PATH", s.archiveFFmpegPath())
-	}
 	select {
 	case archiveExportSemaphore <- struct{}{}:
 		defer func() { <-archiveExportSemaphore }()
@@ -114,6 +111,18 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 		return nil, "", os.ErrNotExist
 	}
 	slicesSortArchiveClips(clips)
+	needsFFmpeg := false
+	for _, clip := range clips {
+		if clip.offset > 0.001 || clip.duration < (clip.duration+clip.offset)-0.001 {
+			needsFFmpeg = true
+			break
+		}
+	}
+	if needsFFmpeg {
+		if _, err := exec.LookPath(s.archiveFFmpegPath()); err != nil {
+			return nil, "", fmt.Errorf("FFmpeg не найден (%s): установите FFmpeg или задайте VIDEOS_FFMPEG_PATH", s.archiveFFmpegPath())
+		}
+	}
 
 	tempDir, err := os.MkdirTemp("", "video-archive-clips-*")
 	if err != nil { return nil, "", fmt.Errorf("create temporary clip directory: %w", err) }
@@ -145,6 +154,20 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 		if clip.offset+clip.duration > actualDuration {
 			clip.duration = actualDuration - clip.offset
 		}
+		if clip.offset <= 0.001 && clip.duration >= actualDuration-0.001 {
+			header := &zip.FileHeader{Name: date + "/" + clip.name, Method: zip.Store}
+			header.SetModTime(clip.modTime)
+			entryWriter, createErr := zipWriter.CreateHeader(header)
+			if createErr == nil { _, createErr = io.Copy(entryWriter, source) }
+			closeErr := source.Close()
+			if createErr != nil || closeErr != nil {
+				_ = zipWriter.Close()
+				if createErr != nil { return nil, "", createErr }
+				return nil, "", closeErr
+			}
+			writtenClips++
+			continue
+		}
 		outputPath := filepath.Join(tempDir, fmt.Sprintf("clip-%06d.mp4", index))
 		offsetArg := strconv.FormatFloat(clip.offset, 'f', 6, 64)
 		durationArg := strconv.FormatFloat(clip.duration, 'f', 6, 64)
@@ -153,7 +176,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-i", "/proc/self/fd/3", "-ss", offsetArg, "-t", durationArg,
 			"-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2", "-pix_fmt", "yuv420p",
 			"-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", outputPath)
 		cmd.ExtraFiles = []*os.File{source}
 		cmd.Stderr = stderr
