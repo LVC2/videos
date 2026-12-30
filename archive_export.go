@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,12 +59,13 @@ type cappedBuffer struct {
 func (b *cappedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	n := len(p)
 	remaining := b.max - b.b.Len()
 	if remaining > 0 {
 		if len(p) > remaining { p = p[:remaining] }
 		_, _ = b.b.Write(p)
 	}
-	return len(p), nil
+	return n, nil
 }
 
 func (b *cappedBuffer) String() string {
@@ -170,9 +172,9 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 			return nil, "", fmt.Errorf("FFmpeg produced an empty clip for %s", clip.name)
 		}
 		clipStart := clip.start + clip.offset
-		startLabel := time.Duration(clipStart * float64(time.Second)).String()
-		endLabel := time.Duration((clipStart + clip.duration) * float64(time.Second)).String()
-		entryName := fmt.Sprintf("%s/%s_%03d_%s-%s.mp4", date, strings.TrimSuffix(clip.name, filepath.Ext(clip.name)), index, strings.ReplaceAll(startLabel, ":", "-"), strings.ReplaceAll(endLabel, ":", "-"))
+		startLabel := formatArchiveClock(clipStart)
+		endLabel := formatArchiveClock(clipStart + clip.duration)
+		entryName := fmt.Sprintf("%s/clip-%03d_%s-%s.mp4", date, index+1, startLabel, endLabel)
 		header := &zip.FileHeader{Name: entryName, Method: zip.Store}
 		header.SetModTime(clip.modTime)
 		entryWriter, createErr := zipWriter.CreateHeader(header)
@@ -194,4 +196,13 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 
 func slicesSortArchiveClips(clips []archiveClip) {
 	sort.Slice(clips, func(i, j int) bool { return clips[i].start < clips[j].start })
+}
+
+func formatArchiveClock(seconds float64) string {
+	millis := int64(seconds*1000 + 0.5)
+	hours := millis / 3_600_000
+	minutes := (millis / 60_000) % 60
+	secs := (millis / 1000) % 60
+	fraction := millis % 1000
+	return fmt.Sprintf("%02d-%02d-%02d.%03d", hours, minutes, secs, fraction)
 }
