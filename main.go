@@ -1812,18 +1812,11 @@ func (s *Server) recordLoop(ctx context.Context, camera Camera, generation uint6
 			continue
 		}
 
+		// Directory creation is performed by openArchiveFile relative to an
+		// already-open archive mount descriptor. Do not use MkdirAll here:
+		// a concurrent SMB unmount could redirect it to the local mountpoint.
 		started := time.Now()
 		dir := filepath.Join(s.cfg.ArchiveDir, camera.ID, started.Format("2006-01-02"))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			log.Printf("camera %s archive directory: %v", camera.ID, err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-			}
-			continue
-		}
-
 		path := filepath.Join(dir, started.Format("15-04-05.000")+".mp4")
 		s.mu.Lock()
 		if recording := s.recordingRuntimes[camera.ID]; recording != nil &&
