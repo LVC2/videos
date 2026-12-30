@@ -480,7 +480,7 @@
                 <span>{{formatBytes(archiveSelectedSegment.size)}}</span>
                 <button class="btn" @click="playArchive(archiveSelectedSegment)">▶ Воспроизвести</button>
               </div>
-              <div class="muted" style="margin-top:9px">Выбранный интервал будет обрезан по времени. Экспорт выполняется через FFmpeg; запись камер при этом не перекодируется.</div>
+              <div class="muted" style="margin-top:9px">Границы выбранного интервала будут обрезаны. Полные сегменты копируются без перекодирования; FFmpeg нужен только для частичных сегментов.</div>
               <div class="archive-actions">
                 <button class="btn" @click="selectArchiveDay">Выбрать весь день</button>
                 <button class="btn primary" :disabled="!archiveSelection || archiveBusy" @click="downloadArchive(false)">Скачать выбранный период (ZIP)</button>
