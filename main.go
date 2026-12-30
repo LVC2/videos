@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -63,6 +62,7 @@ type Config struct {
 	MediaDir          string `json:"media_dir"`
 	ArchiveDir        string `json:"archive_dir"`
 	ArchiveMount      string `json:"archive_mount"`
+	FFmpegPath        string `json:"ffmpeg_path"`
 	SegmentSeconds    int    `json:"segment_seconds"`
 	MotionPostSeconds int    `json:"motion_post_seconds"`
 	DBDSN             string `json:"db_dsn"`
@@ -2810,45 +2810,26 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			if errors.Is(readErr, syscall.ENOENT) { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
 			http.Error(w, readErr.Error(), http.StatusServiceUnavailable); return
 		}
-		type archiveFile struct { name string; start float64 }
-		selected := make([]archiveFile, 0, len(entries))
-		for _, entry := range entries {
-			if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
-			_, startedAt, duration, metadataErr := s.archiveMP4Metadata(filepath.Join(dayDir, entry.Name()), date, entry.Name())
-			if metadataErr != nil {
-				log.Printf("archive download metadata %s/%s: %v", dayDir, entry.Name(), metadataErr)
-				continue
+		zipFile, zipPath, exportErr := s.createArchiveExport(r.Context(), id, date, entries, float64(startSecond), float64(endSecond))
+		if exportErr != nil {
+			if errors.Is(exportErr, os.ErrNotExist) {
+				http.Error(w, "за выбранный период записей нет", http.StatusNotFound)
+				return
 			}
-			startSeconds := float64(startedAt.Hour()*3600+startedAt.Minute()*60+startedAt.Second()) + float64(startedAt.Nanosecond())/1e9
-			if startSeconds < float64(endSecond) && startSeconds+duration > float64(startSecond) {
-				selected = append(selected, archiveFile{name: entry.Name(), start: startSeconds})
+			if strings.Contains(exportErr.Error(), "уже выполняется") {
+				http.Error(w, exportErr.Error(), http.StatusTooManyRequests)
+				return
 			}
+			log.Printf("archive export %s/%s: %v", id, date, exportErr)
+			http.Error(w, exportErr.Error(), http.StatusServiceUnavailable)
+			return
 		}
-		if len(selected) == 0 { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
-		slices.SortFunc(selected, func(a, b archiveFile) int { if a.start < b.start { return -1 }; if a.start > b.start { return 1 }; return 0 })
+		defer zipFile.Close()
+		defer os.Remove(zipPath)
 		filename := "video-archive-" + id + "-" + date + ".zip"
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
-		zw := zip.NewWriter(w)
-		for _, item := range selected {
-			f, info, openErr := s.openArchiveReadFile(filepath.Join(dayDir, item.name))
-			if openErr != nil {
-				log.Printf("archive download open %s/%s: %v", dayDir, item.name, openErr)
-				_ = zw.Close()
-				return
-			}
-			header := &zip.FileHeader{Name: date + "/" + item.name, Method: zip.Store}
-			header.SetModTime(info.ModTime())
-			entryWriter, createErr := zw.CreateHeader(header)
-			if createErr == nil { _, createErr = io.Copy(entryWriter, f) }
-			closeErr := f.Close()
-			if createErr != nil || closeErr != nil {
-				log.Printf("archive download %s/%s: copy=%v close=%v", dayDir, item.name, createErr, closeErr)
-				_ = zw.Close()
-				return
-			}
-		}
-		if err := zw.Close(); err != nil { log.Printf("archive ZIP finalize: %v", err) }
+		http.ServeContent(w, r, filename, time.Now(), zipFile)
 		return
 	}
 
