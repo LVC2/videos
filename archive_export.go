@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"context"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 )
 
 var archiveExportSemaphore = make(chan struct{}, 1)
+var errArchiveExportBusy = errors.New("экспорт архива уже выполняется; повторите попытку позже")
 
 type archiveClip struct {
 	name       string
@@ -87,7 +89,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 	case <-ctx.Done():
 		return nil, "", ctx.Err()
 	default:
-		return nil, "", fmt.Errorf("экспорт архива уже выполняется; повторите попытку позже")
+		return nil, "", errArchiveExportBusy
 	}
 
 	clips := make([]archiveClip, 0, len(entries))
@@ -126,6 +128,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 	}()
 	zipWriter := zip.NewWriter(zipFile)
 
+	writtenClips := 0
 	for index, clip := range clips {
 		if err := ctx.Err(); err != nil { _ = zipWriter.Close(); return nil, "", err }
 		source, sourceInfo, err := s.openArchiveReadFile(clip.relative)
@@ -186,6 +189,11 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 			if createErr != nil { return nil, "", createErr }
 			return nil, "", outputCloseErr
 		}
+		writtenClips++
+	}
+	if writtenClips == 0 {
+		_ = zipWriter.Close()
+		return nil, "", os.ErrNotExist
 	}
 	if err := zipWriter.Close(); err != nil { return nil, "", fmt.Errorf("finalize archive ZIP: %w", err) }
 	if err := zipFile.Sync(); err != nil { return nil, "", fmt.Errorf("sync archive ZIP: %w", err) }
