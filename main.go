@@ -2810,24 +2810,22 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			if errors.Is(readErr, syscall.ENOENT) { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
 			http.Error(w, readErr.Error(), http.StatusServiceUnavailable); return
 		}
-		type archiveFile struct { name string; start int; mod time.Time }
+		type archiveFile struct { name string; start float64; duration float64; mod time.Time }
 		selected := make([]archiveFile, 0, len(entries))
-		segmentSeconds := s.cfg.SegmentSeconds
-		if segmentSeconds <= 0 { segmentSeconds = 300 }
 		for _, entry := range entries {
 			if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
-			info, infoErr := entry.Info()
-			if infoErr != nil || !info.Mode().IsRegular() { continue }
-			clock := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			startedAt, parseErr := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
-			if parseErr != nil { continue }
-			seconds := startedAt.Hour()*3600 + startedAt.Minute()*60 + startedAt.Second()
-			if seconds < endSecond && seconds+segmentSeconds > startSecond {
-				selected = append(selected, archiveFile{name: entry.Name(), start: seconds, mod: info.ModTime()})
+			info, startedAt, duration, metadataErr := s.archiveMP4Metadata(filepath.Join(dayDir, entry.Name()), date, entry.Name())
+			if metadataErr != nil {
+				log.Printf("archive download metadata %s/%s: %v", dayDir, entry.Name(), metadataErr)
+				continue
+			}
+			startSeconds := float64(startedAt.Hour()*3600+startedAt.Minute()*60+startedAt.Second()) + float64(startedAt.Nanosecond())/1e9
+			if startSeconds < float64(endSecond) && startSeconds+duration > float64(startSecond) {
+				selected = append(selected, archiveFile{name: entry.Name(), start: startSeconds, duration: duration, mod: info.ModTime()})
 			}
 		}
 		if len(selected) == 0 { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
-		slices.SortFunc(selected, func(a, b archiveFile) int { return a.start-b.start })
+		slices.SortFunc(selected, func(a, b archiveFile) int { if a.start < b.start { return -1 }; if a.start > b.start { return 1 }; return 0 })
 		filename := "video-archive-" + id + "-" + date + ".zip"
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
@@ -2864,21 +2862,19 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	items := make([]map[string]any, 0, len(entries))
-	segmentSeconds := s.cfg.SegmentSeconds
-	if segmentSeconds <= 0 { segmentSeconds = 300 }
 	for _, entry := range entries {
 		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
-		info, infoErr := entry.Info()
-		if infoErr != nil || !info.Mode().IsRegular() { continue }
-		clock := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-		startedAt, parseErr := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
-		if parseErr != nil { startedAt = info.ModTime() }
 		relPath := filepath.Join(date, entry.Name())
+		info, startedAt, duration, metadataErr := s.archiveMP4Metadata(filepath.Join(dayDir, entry.Name()), date, entry.Name())
+		if metadataErr != nil {
+			log.Printf("archive listing metadata %s/%s: %v", dayDir, entry.Name(), metadataErr)
+			continue
+		}
 		items = append(items, map[string]any{
 			"name": entry.Name(), "file": relPath,
 			"url": "/api/cameras/" + url.PathEscape(id) + "/archive?file=" + url.QueryEscape(relPath),
-			"size": info.Size(), "started": startedAt.Format(time.RFC3339),
-			"duration_seconds": segmentSeconds,
+			"size": info.Size(), "started": startedAt.Format(time.RFC3339Nano),
+			"duration_seconds": duration,
 		})
 	}
 	slices.SortFunc(items, func(a, b map[string]any) int {
