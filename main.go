@@ -2816,7 +2816,7 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 				http.Error(w, "за выбранный период записей нет", http.StatusNotFound)
 				return
 			}
-			if strings.Contains(exportErr.Error(), "уже выполняется") {
+			if errors.Is(exportErr, errArchiveExportBusy) {
 				http.Error(w, exportErr.Error(), http.StatusTooManyRequests)
 				return
 			}
