@@ -29,6 +29,10 @@ type archiveClip struct {
 	modTime           time.Time
 }
 
+func archiveClipNeedsTrim(offset, clipDuration, segmentDuration float64) bool {
+	return offset > 0.001 || clipDuration < segmentDuration-0.001
+}
+
 func archiveClipWindow(segmentStart, segmentDuration, requestedStart, requestedEnd float64) (offset, duration float64, ok bool) {
 	if segmentDuration <= 0 || requestedEnd <= requestedStart {
 		return 0, 0, false
@@ -114,7 +118,7 @@ func (s *Server) createArchiveExport(ctx context.Context, cameraID, date string,
 	slicesSortArchiveClips(clips)
 	needsFFmpeg := false
 	for _, clip := range clips {
-		if clip.offset > 0.001 || clip.duration < clip.segmentDuration-0.001 {
+		if archiveClipNeedsTrim(clip.offset, clip.duration, clip.segmentDuration) {
 			needsFFmpeg = true
 			break
 		}
