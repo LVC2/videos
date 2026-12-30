@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -93,13 +94,19 @@ type recordingRuntime struct {
 	Generation    uint64
 }
 
+type backgroundRuntime struct {
+	Cancel context.CancelFunc
+	Camera Camera
+}
+
 type Server struct {
 	cfg               Config
 	db                *sql.DB
 	cameras           []Camera
-	runtimes          map[string]*cameraRuntime
-	motionRuntimes    map[string]*motionRuntime
-	recordingRuntimes map[string]*recordingRuntime
+	runtimes           map[string]*cameraRuntime
+	motionRuntimes     map[string]*motionRuntime
+	recordingRuntimes  map[string]*recordingRuntime
+	backgroundRuntimes map[string]*backgroundRuntime
 	mu                sync.RWMutex
 	http              *http.Client
 }
@@ -165,9 +172,10 @@ func main() {
 		cfg:               cfg,
 		db:                db,
 		cameras:           cameras,
-		runtimes:          map[string]*cameraRuntime{},
-		motionRuntimes:    map[string]*motionRuntime{},
-		recordingRuntimes: map[string]*recordingRuntime{},
+		runtimes:           map[string]*cameraRuntime{},
+		motionRuntimes:     map[string]*motionRuntime{},
+		recordingRuntimes:  map[string]*recordingRuntime{},
+		backgroundRuntimes: map[string]*backgroundRuntime{},
 		http:              &http.Client{Timeout: 15 * time.Second},
 	}
 
@@ -202,6 +210,10 @@ func main() {
 	log.Printf("video-core listening on %s", cfg.Listen)
 	log.Printf("go2rtc API: %s", cfg.Go2RTC)
 
+	// Background VMD and recording are independent from viewing/autostart.
+	// Reconciliation also retries cameras whose go2rtc setup is temporarily unavailable.
+	go s.runBackgroundReconciler(context.Background())
+
 	// Start the HTTP API immediately. Camera autostart can take several seconds
 	// per camera and must not make nginx return 502 while the service boots.
 	go func() {
@@ -234,6 +246,8 @@ func loadCameras(db *sql.DB) ([]Camera, error) {
 		COALESCE(c.rtsp_username, ''), COALESCE(c.rtsp_password, ''),
 		c.enabled, c.autostart, COALESCE(c.source_type,'ip'), c.dvr_device_id, c.dvr_channel,
 		COALESCE(d.name, ''), COALESCE(d.ip, ''), COALESCE(d.username, ''), COALESCE(d.password, ''),
+		COALESCE(c.recording_mode, 'motion'), c.motion_post_seconds,
+		COALESCE(c.schedule_timezone, 'Asia/Almaty'),
 		c.section_id, COALESCE(s.name, ''), c.sort_order
 		FROM cameras c
 		LEFT JOIN sections s ON s.id = c.section_id
@@ -251,10 +265,12 @@ func loadCameras(db *sql.DB) ([]Camera, error) {
 		var dbID int64
 		var slug, name, rtspURL, username, password, sourceType, dvrName, dvrIP, dvrUser, dvrPass, sectionName string
 		var enabled, autostart bool
-		var dvrDeviceID, dvrChannel, sectionID sql.NullInt64
+		var dvrDeviceID, dvrChannel, sectionID, motionPostSeconds sql.NullInt64
+		var recordingMode, scheduleTimezone string
 		var sortOrder int
 		if err := rows.Scan(&dbID, &slug, &name, &rtspURL, &username, &password, &enabled, &autostart,
 			&sourceType, &dvrDeviceID, &dvrChannel, &dvrName, &dvrIP, &dvrUser, &dvrPass,
+			&recordingMode, &motionPostSeconds, &scheduleTimezone,
 			&sectionID, &sectionName, &sortOrder); err != nil {
 			return nil, err
 		}
@@ -285,12 +301,48 @@ func loadCameras(db *sql.DB) ([]Camera, error) {
 			DBID: dbID, ID: slug, Name: name, IP: ip, Username: username, Password: password,
 			RTSP: mainURL, SubRTSP: subURL, Enabled: enabled, Autostart: autostart,
 			SourceType: sourceType, DVRDeviceID: dvrDeviceID, DVRChannel: dvrChannelNumber, DVRName: dvrName,
+			RecordingMode: RecordingMode(recordingMode), MotionPostSeconds: motionPostSeconds,
+			ScheduleTimezone: scheduleTimezone,
 			SectionID: sectionID, SectionName: sectionName, SortOrder: sortOrder,
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	cameraByDBID := make(map[int64]int, len(cameras))
+	for i := range cameras {
+		cameraByDBID[cameras[i].DBID] = i
+	}
+	intervalRows, err := db.Query(`SELECT camera_id, weekday,
+		TIME_FORMAT(start_time, '%H:%i'), TIME_FORMAT(end_time, '%H:%i')
+		FROM camera_recording_intervals
+		ORDER BY camera_id, weekday, start_time`)
+	if err != nil {
+		return nil, err
+	}
+	for intervalRows.Next() {
+		var cameraID int64
+		var interval RecordingInterval
+		if err := intervalRows.Scan(&cameraID, &interval.Weekday, &interval.StartTime, &interval.EndTime); err != nil {
+			intervalRows.Close()
+			return nil, err
+		}
+		if index, ok := cameraByDBID[cameraID]; ok {
+			cameras[index].RecordingIntervals = append(cameras[index].RecordingIntervals, interval)
+		}
+	}
+	if err := intervalRows.Err(); err != nil {
+		intervalRows.Close()
+		return nil, err
+	}
+	if err := intervalRows.Close(); err != nil {
+		return nil, err
+	}
+
 	log.Printf("loaded %d cameras from MariaDB", len(cameras))
 	return cameras, nil
 }
@@ -1025,6 +1077,7 @@ func (s *Server) reloadCameras() error {
 	s.mu.Lock()
 	s.cameras = cameras
 	s.mu.Unlock()
+	go s.syncBackgroundCameras(cameras)
 	return nil
 }
 
@@ -1485,7 +1538,6 @@ func (s *Server) start(camera Camera) error {
 		s.mu.Unlock()
 	} else {
 		s.probeSnapshot(camera.ID)
-		go s.motionLoop(ctx, camera)
 	}
 	log.Printf("camera %s started via go2rtc: main=%s sub=%s source=%s", camera.ID, camera.ID+"_main", camera.ID+"_sub", camera.SourceType)
 	return nil
@@ -1501,9 +1553,6 @@ func (s *Server) stop(id string) {
 	delete(s.runtimes, id)
 	if rt.StopTimer != nil {
 		rt.StopTimer.Stop()
-	}
-	if recording := s.recordingRuntimes[id]; recording != nil && recording.Cancel != nil {
-		recording.Cancel()
 	}
 	rt.Cancel()
 	s.mu.Unlock()
@@ -1659,12 +1708,6 @@ func (s *Server) handleMotionXML(id string, data []byte) {
 
 func (s *Server) motionActive(id string) {
 	s.mu.Lock()
-	rt := s.runtimes[id]
-	if rt == nil {
-		s.mu.Unlock()
-		return
-	}
-
 	motion := s.motionRuntimes[id]
 	if motion == nil {
 		motion = &motionRuntime{}
@@ -1678,49 +1721,28 @@ func (s *Server) motionActive(id string) {
 
 	motion.Active = true
 	motion.MotionUntil = time.Now()
-
-	// Запись пока ещё хранится в cameraRuntime.
-	recording := s.recordingRuntimes[id]
-	already := recording != nil && recording.Recording
-	recentAttempt := !motion.LastRecordAttempt.IsZero() &&
-		time.Since(motion.LastRecordAttempt) < 10*time.Second
-
-	if !already && !recentAttempt {
-		motion.LastRecordAttempt = time.Now()
-	}
 	s.mu.Unlock()
-
-	if !already && !recentAttempt {
-		if err := s.startRecording(id); err != nil {
-			log.Printf("camera %s start recording: %v", id, err)
-		}
-	}
 }
 
 func (s *Server) motionInactive(id string) {
-	s.mu.Lock()
-	if s.runtimes[id] == nil {
-		s.mu.Unlock()
-		return
+	camera, cameraOK := s.findCamera(id)
+	delaySeconds := s.cfg.MotionPostSeconds
+	if cameraOK && camera.MotionPostSeconds.Valid {
+		delaySeconds = int(camera.MotionPostSeconds.Int64)
+	}
+	if delaySeconds < 0 {
+		delaySeconds = 0
 	}
 
+	s.mu.Lock()
 	motion := s.motionRuntimes[id]
 	if motion == nil {
 		motion = &motionRuntime{}
 		s.motionRuntimes[id] = motion
 	}
 
-	if motion.StopTimer != nil {
-		motion.StopTimer.Stop()
-	}
-
 	motion.Active = false
-	delay := time.Duration(s.cfg.MotionPostSeconds) * time.Second
-	motion.MotionUntil = time.Now().Add(delay)
-
-	motion.StopTimer = time.AfterFunc(delay, func() {
-		s.stopRecording(id)
-	})
+	motion.MotionUntil = time.Now().Add(time.Duration(delaySeconds) * time.Second)
 	s.mu.Unlock()
 }
 
@@ -1729,18 +1751,13 @@ func (s *Server) startRecording(id string) error {
 	if !ok {
 		return fmt.Errorf("camera not found")
 	}
-	if err := s.archiveReady(); err != nil {
-		return err
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 
-	// Пока сохраняем прежнее условие запуска: просмотр должен быть активен.
-	if s.runtimes[id] == nil {
+	if s.backgroundRuntimes[id] == nil {
 		s.mu.Unlock()
 		cancel()
-		return fmt.Errorf("camera is stopped")
+		return fmt.Errorf("camera background lifecycle is not running")
 	}
 
 	recording := s.recordingRuntimes[id]
