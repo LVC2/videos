@@ -14,6 +14,7 @@ import (
 func (s *Server) runBackgroundReconciler(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	defer s.stopAllBackgroundCameras()
 
 	for {
 		s.mu.RLock()
@@ -27,6 +28,23 @@ func (s *Server) runBackgroundReconciler(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// stopAllBackgroundCameras releases every worker owned by the reconciler.
+func (s *Server) stopAllBackgroundCameras() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	s.mu.RLock()
+	ids := make([]string, 0, len(s.backgroundRuntimes))
+	for id := range s.backgroundRuntimes {
+		ids = append(ids, id)
+	}
+	s.mu.RUnlock()
+
+	for _, id := range ids {
+		s.stopBackground(id)
 	}
 }
 
