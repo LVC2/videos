@@ -89,10 +89,10 @@ func TestSyncBackgroundCamerasStartsEnabledIPWithoutViewing(t *testing.T) {
 }
 
 func TestSyncBackgroundCamerasDoesNotRestartUnchangedCamera(t *testing.T) {
-	s, cleanup := newLifecycleTestServer(t)
+	s, cameraIP, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
-	camera := lifecycleTestCamera("front-door")
+	camera := lifecycleTestCamera("front-door", cameraIP)
 	s.syncBackgroundCameras([]Camera{camera})
 	first := waitForLifecycle(t, s, camera.ID, true)
 
@@ -104,10 +104,10 @@ func TestSyncBackgroundCamerasDoesNotRestartUnchangedCamera(t *testing.T) {
 }
 
 func TestSyncBackgroundCamerasRestartsChangedCamera(t *testing.T) {
-	s, cleanup := newLifecycleTestServer(t)
+	s, cameraIP, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
-	camera := lifecycleTestCamera("front-door")
+	camera := lifecycleTestCamera("front-door", cameraIP)
 	s.syncBackgroundCameras([]Camera{camera})
 	first := waitForLifecycle(t, s, camera.ID, true)
 
@@ -134,10 +134,10 @@ func TestSyncBackgroundCamerasStopsDisabledAndRemovedCameras(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s, cleanup := newLifecycleTestServer(t)
+			s, cameraIP, cleanup := newLifecycleTestServer(t)
 			defer cleanup()
 
-			camera := lifecycleTestCamera("front-door")
+			camera := lifecycleTestCamera("front-door", cameraIP)
 			s.syncBackgroundCameras([]Camera{camera})
 			waitForLifecycle(t, s, camera.ID, true)
 
@@ -148,7 +148,7 @@ func TestSyncBackgroundCamerasStopsDisabledAndRemovedCameras(t *testing.T) {
 }
 
 func TestSyncBackgroundCamerasSkipsDVR(t *testing.T) {
-	s, cleanup := newLifecycleTestServer(t)
+	s, cameraIP, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
 	camera := lifecycleTestCamera("dvr-channel", cameraIP)
@@ -159,10 +159,10 @@ func TestSyncBackgroundCamerasSkipsDVR(t *testing.T) {
 }
 
 func TestRunBackgroundReconcilerStopsOnContextCancellation(t *testing.T) {
-	s, cleanup := newLifecycleTestServer(t)
+	s, cameraIP, cleanup := newLifecycleTestServer(t)
 	defer cleanup()
 
-	camera := lifecycleTestCamera("front-door")
+	camera := lifecycleTestCamera("front-door", cameraIP)
 	s.cameras = []Camera{camera}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
