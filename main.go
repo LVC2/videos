@@ -1880,13 +1880,16 @@ func (s *Server) recordSegment(parent context.Context, camera Camera, path strin
 		}
 	}()
 
-	_, copyErr := io.Copy(f, resp.Body)
+	written, copyErr := io.Copy(f, resp.Body)
 	closeErr := f.Close()
 	if parent.Err() != nil {
 		return nil
 	}
 	if copyErr != nil {
 		return copyErr
+	}
+	if written == 0 {
+		return fmt.Errorf("go2rtc returned an empty recording segment")
 	}
 	if closeErr != nil {
 		return closeErr
@@ -2071,11 +2074,27 @@ func (s *Server) openArchiveTempFile(path string) (*os.File, func(bool) error, e
 		closeFDs()
 		return nil, nil, fmt.Errorf("archive filename is invalid")
 	}
-	tempName := filename + ".part"
-	fileFD, err := syscall.Openat(currentFD, tempName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
-	if err != nil {
+	var tempName string
+	var fileFD int
+	for attempt := 0; attempt < 5; attempt++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			closeFDs()
+			return nil, nil, fmt.Errorf("generate temporary archive name: %w", err)
+		}
+		tempName = filename + "." + hex.EncodeToString(suffix[:]) + ".part"
+		fileFD, err = syscall.Openat(currentFD, tempName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
+		if err == nil {
+			break
+		}
+		if err != syscall.EEXIST {
+			closeFDs()
+			return nil, nil, fmt.Errorf("create temporary archive segment: %w", err)
+		}
+	}
+	if fileFD == 0 {
 		closeFDs()
-		return nil, nil, fmt.Errorf("create temporary archive segment: %w", err)
+		return nil, nil, fmt.Errorf("could not allocate a unique temporary archive filename")
 	}
 
 	var once sync.Once
