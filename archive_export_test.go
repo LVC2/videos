@@ -29,3 +29,9 @@ func TestArchiveClipWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatArchiveClock(t *testing.T) {
+	if got := formatArchiveClock(3661.234); got != "01-01-01.234" {
+		t.Fatalf("formatArchiveClock = %q, want 01-01-01.234", got)
+	}
+}
