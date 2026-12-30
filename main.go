@@ -2824,8 +2824,8 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			http.Error(w, exportErr.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		defer zipFile.Close()
 		defer os.Remove(zipPath)
+		defer zipFile.Close()
 		filename := "video-archive-" + id + "-" + date + ".zip"
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
