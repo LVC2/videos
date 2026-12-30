@@ -2849,7 +2849,7 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		for _, item := range selected {
 			f, openErr := os.Open(item.path)
 			if openErr != nil { log.Printf("archive download open %s: %v", item.path, openErr); _ = zw.Close(); return }
-			header := &zip.FileHeader{Name: date + "/" + item.name, Method: zip.Deflate}
+			header := &zip.FileHeader{Name: date + "/" + item.name, Method: zip.Store}
 			header.SetModTime(item.mod)
 			entryWriter, createErr := zw.CreateHeader(header)
 			if createErr == nil { _, createErr = io.Copy(entryWriter, f) }
