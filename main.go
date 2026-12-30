@@ -1838,7 +1838,10 @@ func (s *Server) recordLoop(ctx context.Context, camera Camera, generation uint6
 }
 
 func (s *Server) recordSegment(parent context.Context, camera Camera, path string) error {
-	ctx, cancel := context.WithTimeout(parent, time.Duration(s.cfg.SegmentSeconds)*time.Second)
+	// go2rtc's duration controls the media segment; allow additional time for
+	// response setup and transfer completion so the client timeout does not
+	// cut off a valid segment at the same instant.
+	ctx, cancel := context.WithTimeout(parent, time.Duration(s.cfg.SegmentSeconds+15)*time.Second)
 	defer cancel()
 
 	u := s.cfg.Go2RTC + "/api/stream.mp4?src=" + url.QueryEscape(camera.ID+"_main") +
@@ -1866,20 +1869,33 @@ func (s *Server) recordSegment(parent context.Context, camera Camera, path strin
 		return err
 	}
 
-	f, err := s.openArchiveFile(path)
+	f, publish, err := s.openArchiveTempFile(path)
 	if err != nil {
 		return err
 	}
+	published := false
+	defer func() {
+		if !published {
+			_ = publish(false)
+		}
+	}()
+
 	_, copyErr := io.Copy(f, resp.Body)
 	closeErr := f.Close()
-
 	if parent.Err() != nil {
 		return nil
 	}
 	if copyErr != nil {
 		return copyErr
 	}
-	return closeErr
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := publish(true); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }
 
 func (s *Server) stopRecording(id string) {
@@ -1957,66 +1973,60 @@ func mountIDForFD(fd int) (string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
 	if err != nil {
 		return "", err
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "mnt_id:" {
-			return fields[1], nil
-		}
-	}
-	return "", fmt.Errorf("mount ID is missing from fdinfo for descriptor %d", fd)
-}
-
-// openArchiveFile creates and opens a segment relative to an anchored archive
-// mount. It never resolves the destination again from the process root.
-func (s *Server) openArchiveFile(path string) (*os.File, error) {
+// openArchiveTempFile creates a temporary segment relative to an anchored
+// archive directory descriptor. The returned publish function either atomically
+// renames the completed file into place or removes the incomplete temporary.
+func (s *Server) openArchiveTempFile(path string) (*os.File, func(bool) error, error) {
 	if err := s.archiveReady(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	mount, err := filepath.Abs(filepath.Clean(strings.TrimSpace(s.cfg.ArchiveMount)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	archiveDir, err := filepath.Abs(filepath.Clean(strings.TrimSpace(s.cfg.ArchiveDir)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	archiveRel, err := filepath.Rel(mount, archiveDir)
 	if err != nil || !filepath.IsLocal(archiveRel) {
-		return nil, fmt.Errorf("archive directory is outside archive mount")
+		return nil, nil, fmt.Errorf("archive directory is outside archive mount")
 	}
 	targetRel, err := filepath.Rel(archiveDir, target)
 	if err != nil || !filepath.IsLocal(targetRel) || targetRel == "." {
-		return nil, fmt.Errorf("archive file is outside archive directory")
+		return nil, nil, fmt.Errorf("archive file is outside archive directory")
 	}
 
 	rootFD, err := syscall.Open(mount, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open archive mount: %w", err)
+		return nil, nil, fmt.Errorf("open archive mount: %w", err)
 	}
 	currentFD := rootFD
-	defer syscall.Close(rootFD)
-	defer func() {
+	closeFDs := func() {
 		if currentFD != rootFD {
 			_ = syscall.Close(currentFD)
 		}
-	}()
+		_ = syscall.Close(rootFD)
+	}
 
 	fdMountID, err := mountIDForFD(rootFD)
 	if err != nil {
-		return nil, err
+		closeFDs()
+		return nil, nil, err
 	}
 	pathMountID, err := mountIDForPath(mount)
 	if err != nil {
-		return nil, err
+		closeFDs()
+		return nil, nil, err
 	}
 	if pathMountID == "" || fdMountID != pathMountID {
-		return nil, fmt.Errorf("archive mount changed while opening destination")
+		closeFDs()
+		return nil, nil, fmt.Errorf("archive mount changed while opening destination")
 	}
 
 	directories := strings.Split(filepath.Clean(filepath.Join(archiveRel, filepath.Dir(targetRel))), string(os.PathSeparator))
@@ -2025,17 +2035,20 @@ func (s *Server) openArchiveFile(path string) (*os.File, error) {
 			continue
 		}
 		if part == ".." {
-			return nil, fmt.Errorf("archive path contains parent traversal")
+			closeFDs()
+			return nil, nil, fmt.Errorf("archive path contains parent traversal")
 		}
 		nextFD, openErr := syscall.Openat(currentFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 		if openErr == syscall.ENOENT {
 			if mkdirErr := syscall.Mkdirat(currentFD, part, 0755); mkdirErr != nil && mkdirErr != syscall.EEXIST {
-				return nil, fmt.Errorf("create archive directory %q: %w", part, mkdirErr)
+				closeFDs()
+				return nil, nil, fmt.Errorf("create archive directory %q: %w", part, mkdirErr)
 			}
 			nextFD, openErr = syscall.Openat(currentFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 		}
 		if openErr != nil {
-			return nil, fmt.Errorf("open archive directory %q: %w", part, openErr)
+			closeFDs()
+			return nil, nil, fmt.Errorf("open archive directory %q: %w", part, openErr)
 		}
 		if currentFD != rootFD {
 			_ = syscall.Close(currentFD)
@@ -2045,15 +2058,40 @@ func (s *Server) openArchiveFile(path string) (*os.File, error) {
 
 	filename := filepath.Base(targetRel)
 	if filename == "." || filename == string(os.PathSeparator) || filename == "" {
-		return nil, fmt.Errorf("archive filename is invalid")
+		closeFDs()
+		return nil, nil, fmt.Errorf("archive filename is invalid")
 	}
-	fileFD, err := syscall.Openat(currentFD, filename, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
+	tempName := filename + ".part"
+	fileFD, err := syscall.Openat(currentFD, tempName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0644)
 	if err != nil {
-		return nil, fmt.Errorf("open archive segment: %w", err)
+		closeFDs()
+		return nil, nil, fmt.Errorf("create temporary archive segment: %w", err)
 	}
-	return os.NewFile(uintptr(fileFD), target), nil
-}
 
+	var once sync.Once
+	var publishErr error
+	publish := func(commit bool) error {
+		once.Do(func() {
+			if commit {
+				publishErr = syscall.Renameat(currentFD, tempName, currentFD, filename)
+				if publishErr == nil {
+					publishErr = syscall.Fsync(currentFD)
+				}
+			} else {
+				publishErr = syscall.Unlinkat(currentFD, tempName)
+				if publishErr == syscall.ENOENT {
+					publishErr = nil
+				}
+			}
+			if currentFD != rootFD {
+				_ = syscall.Close(currentFD)
+			}
+			_ = syscall.Close(rootFD)
+		})
+		return publishErr
+	}
+	return os.NewFile(uintptr(fileFD), tempName), publish, nil
+}
 func decodeMountInfoPath(value string) string {
 	var b strings.Builder
 	for i := 0; i < len(value); i++ {
