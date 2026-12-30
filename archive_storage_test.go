@@ -43,7 +43,7 @@ func TestArchiveReadyRejectsUnmountedPath(t *testing.T) {
 	}
 }
 
-func TestOpenArchiveFileRejectsUnmountedPathWithoutLocalFallback(t *testing.T) {
+func TestOpenArchiveTempFileRejectsUnmountedPathWithoutLocalFallback(t *testing.T) {
 	root := t.TempDir()
 	archiveDir := filepath.Join(root, "recordings")
 	target := filepath.Join(archiveDir, "front-door", "2026-12-30", "10-00-00.mp4")
@@ -52,13 +52,16 @@ func TestOpenArchiveFileRejectsUnmountedPathWithoutLocalFallback(t *testing.T) {
 		ArchiveDir:   archiveDir,
 	}}
 
-	file, err := s.openArchiveFile(target)
+	file, publish, err := s.openArchiveTempFile(target)
 	if file != nil {
 		file.Close()
-		t.Fatal("openArchiveFile unexpectedly opened a file on an unmounted path")
+		t.Fatal("openArchiveTempFile unexpectedly opened a file on an unmounted path")
 	}
+	if publish != nil {
+		t.Fatal("openArchiveTempFile returned a publish function for an unmounted path")
+}
 	if err == nil || !strings.Contains(err.Error(), "not mounted") {
-		t.Fatalf("openArchiveFile error = %v, want not-mounted error", err)
+		t.Fatalf("openArchiveTempFile error = %v, want not-mounted error", err)
 	}
 	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
 		t.Fatalf("local fallback file unexpectedly exists, stat error = %v", statErr)
