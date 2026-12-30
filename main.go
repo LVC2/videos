@@ -21,7 +21,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1519,7 +1518,7 @@ func (s *Server) start(camera Camera) error {
 		return fmt.Errorf("go2rtc sub stream: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	_, cancel := context.WithCancel(context.Background())
 	rt := &cameraRuntime{Cancel: cancel, Started: time.Now()}
 
 	s.mu.Lock()
