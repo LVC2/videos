@@ -2810,18 +2810,18 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			if errors.Is(readErr, syscall.ENOENT) { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
 			http.Error(w, readErr.Error(), http.StatusServiceUnavailable); return
 		}
-		type archiveFile struct { name string; start float64; duration float64 }
+		type archiveFile struct { name string; start float64 }
 		selected := make([]archiveFile, 0, len(entries))
 		for _, entry := range entries {
 			if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
-			info, startedAt, duration, metadataErr := s.archiveMP4Metadata(filepath.Join(dayDir, entry.Name()), date, entry.Name())
+			_, startedAt, duration, metadataErr := s.archiveMP4Metadata(filepath.Join(dayDir, entry.Name()), date, entry.Name())
 			if metadataErr != nil {
 				log.Printf("archive download metadata %s/%s: %v", dayDir, entry.Name(), metadataErr)
 				continue
 			}
 			startSeconds := float64(startedAt.Hour()*3600+startedAt.Minute()*60+startedAt.Second()) + float64(startedAt.Nanosecond())/1e9
 			if startSeconds < float64(endSecond) && startSeconds+duration > float64(startSecond) {
-				selected = append(selected, archiveFile{name: entry.Name(), start: startSeconds, duration: duration})
+				selected = append(selected, archiveFile{name: entry.Name(), start: startSeconds})
 			}
 		}
 		if len(selected) == 0 { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
