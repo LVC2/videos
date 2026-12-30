@@ -178,4 +178,5 @@ func TestRunBackgroundReconcilerStopsOnContextCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("background reconciler did not stop after context cancellation")
 	}
+	waitForLifecycle(t, s, camera.ID, false)
 }
