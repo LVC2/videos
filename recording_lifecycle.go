@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"reflect"
+	"sync"
 	"time"
 )
 
@@ -29,9 +31,17 @@ func (s *Server) runBackgroundReconciler(ctx context.Context) {
 }
 
 func (s *Server) syncBackgroundCameras(cameras []Camera) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	desired := make(map[string]Camera)
+	enabledIDs := make(map[string]struct{})
 	for _, camera := range cameras {
-		if camera.Enabled && camera.SourceType != "dvr" {
+		if !camera.Enabled {
+			continue
+		}
+		enabledIDs[camera.ID] = struct{}{}
+		if camera.SourceType != "dvr" {
 			desired[camera.ID] = camera
 		}
 	}
@@ -41,15 +51,22 @@ func (s *Server) syncBackgroundCameras(cameras []Camera) {
 	for id, runtime := range s.backgroundRuntimes {
 		existing[id] = runtime.Camera
 	}
+	viewingIDs := make([]string, 0, len(s.runtimes))
+	for id := range s.runtimes {
+		viewingIDs = append(viewingIDs, id)
+	}
 	s.mu.RUnlock()
+
+	for _, id := range viewingIDs {
+		if _, enabled := enabledIDs[id]; !enabled {
+			s.stop(id)
+		}
+	}
 
 	for id, current := range existing {
 		next, ok := desired[id]
 		if !ok || !reflect.DeepEqual(current, next) {
 			s.stopBackground(id)
-			if !ok {
-				s.stop(id)
-			}
 		}
 	}
 
@@ -76,24 +93,38 @@ func (s *Server) startBackground(camera Camera) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	if current := s.backgroundRuntimes[camera.ID]; current != nil {
+		s.mu.Unlock()
+		cancel()
 		if reflect.DeepEqual(current.Camera, camera) {
-			s.mu.Unlock()
-			cancel()
 			return nil
 		}
-		current.Cancel()
+		return fmt.Errorf("camera %s background lifecycle changed during reconciliation", camera.ID)
 	}
+	done := make(chan struct{})
 	s.backgroundRuntimes[camera.ID] = &backgroundRuntime{
 		Cancel: cancel,
 		Camera: camera,
+		Done:   done,
 	}
 	if s.motionRuntimes[camera.ID] == nil {
 		s.motionRuntimes[camera.ID] = &motionRuntime{}
 	}
 	s.mu.Unlock()
 
-	go s.motionLoop(ctx, camera)
-	go s.recordingSupervisor(ctx, camera)
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		s.motionLoop(ctx, camera)
+	}()
+	go func() {
+		defer workers.Done()
+		s.recordingSupervisor(ctx, camera)
+	}()
+	go func() {
+		workers.Wait()
+		close(done)
+	}()
 	log.Printf("camera %s background VMD/recording lifecycle started", camera.ID)
 	return nil
 }
@@ -101,9 +132,11 @@ func (s *Server) startBackground(camera Camera) error {
 func (s *Server) stopBackground(id string) {
 	s.mu.Lock()
 	runtime := s.backgroundRuntimes[id]
+	var done <-chan struct{}
 	if runtime != nil {
 		delete(s.backgroundRuntimes, id)
 		runtime.Cancel()
+		done = runtime.Done
 	}
 	if motion := s.motionRuntimes[id]; motion != nil {
 		if motion.StopTimer != nil {
@@ -115,6 +148,9 @@ func (s *Server) stopBackground(id string) {
 	s.mu.Unlock()
 
 	s.stopRecording(id)
+	if done != nil {
+		<-done
+	}
 	if runtime != nil {
 		log.Printf("camera %s background VMD/recording lifecycle stopped", id)
 	}

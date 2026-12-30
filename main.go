@@ -97,6 +97,7 @@ type recordingRuntime struct {
 type backgroundRuntime struct {
 	Cancel context.CancelFunc
 	Camera Camera
+	Done   <-chan struct{}
 }
 
 type Server struct {
@@ -107,6 +108,7 @@ type Server struct {
 	motionRuntimes     map[string]*motionRuntime
 	recordingRuntimes  map[string]*recordingRuntime
 	backgroundRuntimes map[string]*backgroundRuntime
+	lifecycleMu       sync.Mutex
 	mu                sync.RWMutex
 	http              *http.Client
 }
