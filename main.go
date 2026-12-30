@@ -2007,8 +2007,9 @@ func (s *Server) openArchiveFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("open archive mount: %w", err)
 	}
 	currentFD := rootFD
+	defer syscall.Close(rootFD)
 	defer func() {
-		if currentFD >= 0 {
+		if currentFD != rootFD {
 			_ = syscall.Close(currentFD)
 		}
 	}()
