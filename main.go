@@ -2747,7 +2747,10 @@ func (s *Server) configAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string) {
-	root := filepath.Join(s.cfg.ArchiveDir, id)
+	if !isSafeArchiveComponent(id) {
+		http.Error(w, "invalid camera id", http.StatusBadRequest)
+		return
+	}
 	if err := s.archiveReady(); err != nil {
 		if r.URL.Query().Get("file") == "" {
 			jsonResponse(w, map[string]any{"storage_mounted": false, "date": strings.TrimSpace(r.URL.Query().Get("date")), "items": []any{}, "error": err.Error()})
@@ -2757,35 +2760,22 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 
-	relFile := strings.TrimSpace(r.URL.Query().Get("file"))
-	if relFile != "" {
-		relFile = filepath.Clean(relFile)
-		if filepath.IsAbs(relFile) || relFile == "." || relFile == ".." || strings.HasPrefix(relFile, ".."+string(os.PathSeparator)) {
+	if relFile := strings.TrimSpace(r.URL.Query().Get("file")); relFile != "" {
+		if !filepath.IsLocal(relFile) || filepath.Clean(relFile) != relFile || strings.Contains(relFile, "\\") {
 			http.Error(w, "invalid archive file", http.StatusBadRequest)
 			return
 		}
-		target := filepath.Join(root, relFile)
-		rel, err := filepath.Rel(root, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			http.Error(w, "invalid archive file", http.StatusBadRequest)
-			return
-		}
-		info, err := os.Stat(target)
-		if err != nil {
-			if os.IsNotExist(err) {
-				http.NotFound(w, r)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if info.IsDir() || strings.ToLower(filepath.Ext(info.Name())) != ".mp4" {
+		if strings.ToLower(filepath.Ext(relFile)) != ".mp4" {
 			http.Error(w, "archive file is not playable", http.StatusBadRequest)
 			return
 		}
-		f, err := os.Open(target)
+		f, info, err := s.openArchiveReadFile(filepath.Join(id, relFile))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			if errors.Is(err, syscall.ENOENT) { http.NotFound(w, r); return }
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				http.Error(w, "invalid archive file", http.StatusBadRequest); return
+			}
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		defer f.Close()
@@ -2795,13 +2785,12 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 	}
 
 	date := strings.TrimSpace(r.URL.Query().Get("date"))
-	if date == "" {
-		date = time.Now().Format("2006-01-02")
-	}
-	if _, err := time.Parse("2006-01-02", date); err != nil {
+	if date == "" { date = time.Now().Format("2006-01-02") }
+	if parsedDate, err := time.Parse("2006-01-02", date); err != nil || parsedDate.Format("2006-01-02") != date {
 		http.Error(w, "date must be YYYY-MM-DD", http.StatusBadRequest)
 		return
 	}
+	dayDir := filepath.Join(id, date)
 
 	if r.URL.Query().Get("download") == "1" {
 		startSecond, endSecond := 0, 86400
@@ -2809,22 +2798,19 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			var parseErr error
 			startSecond, parseErr = strconv.Atoi(r.URL.Query().Get("start"))
 			if parseErr != nil || startSecond < 0 || startSecond >= 86400 {
-				http.Error(w, "start must be seconds from 00:00 to 86399", http.StatusBadRequest)
-				return
+				http.Error(w, "start must be seconds from 00:00 to 86399", http.StatusBadRequest); return
 			}
 			endSecond, parseErr = strconv.Atoi(r.URL.Query().Get("end"))
 			if parseErr != nil || endSecond <= startSecond || endSecond > 86400 {
-				http.Error(w, "end must be greater than start and at most 86400", http.StatusBadRequest)
-				return
+				http.Error(w, "end must be greater than start and at most 86400", http.StatusBadRequest); return
 			}
 		}
-		dir := filepath.Join(root, date)
-		entries, readErr := os.ReadDir(dir)
+		entries, readErr := s.readArchiveDirectory(dayDir)
 		if readErr != nil {
-			if os.IsNotExist(readErr) { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
-			http.Error(w, readErr.Error(), http.StatusInternalServerError); return
+			if errors.Is(readErr, syscall.ENOENT) { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
+			http.Error(w, readErr.Error(), http.StatusServiceUnavailable); return
 		}
-		type archiveFile struct { name, path string; start int; mod time.Time }
+		type archiveFile struct { name string; start int; mod time.Time }
 		selected := make([]archiveFile, 0, len(entries))
 		segmentSeconds := s.cfg.SegmentSeconds
 		if segmentSeconds <= 0 { segmentSeconds = 300 }
@@ -2833,11 +2819,11 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 			info, infoErr := entry.Info()
 			if infoErr != nil || !info.Mode().IsRegular() { continue }
 			clock := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			parsed, parseErr := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
+			startedAt, parseErr := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
 			if parseErr != nil { continue }
-			seconds := parsed.Hour()*3600 + parsed.Minute()*60 + parsed.Second()
+			seconds := startedAt.Hour()*3600 + startedAt.Minute()*60 + startedAt.Second()
 			if seconds < endSecond && seconds+segmentSeconds > startSecond {
-				selected = append(selected, archiveFile{name: entry.Name(), path: filepath.Join(dir, entry.Name()), start: seconds, mod: info.ModTime()})
+				selected = append(selected, archiveFile{name: entry.Name(), start: seconds, mod: info.ModTime()})
 			}
 		}
 		if len(selected) == 0 { http.Error(w, "за выбранный период записей нет", http.StatusNotFound); return }
@@ -2847,57 +2833,56 @@ func (s *Server) cameraArchive(w http.ResponseWriter, r *http.Request, id string
 		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
 		zw := zip.NewWriter(w)
 		for _, item := range selected {
-			f, openErr := os.Open(item.path)
-			if openErr != nil { log.Printf("archive download open %s: %v", item.path, openErr); _ = zw.Close(); return }
+			f, info, openErr := s.openArchiveReadFile(filepath.Join(dayDir, item.name))
+			if openErr != nil {
+				log.Printf("archive download open %s/%s: %v", dayDir, item.name, openErr)
+				_ = zw.Close()
+				return
+			}
 			header := &zip.FileHeader{Name: date + "/" + item.name, Method: zip.Store}
-			header.SetModTime(item.mod)
+			header.SetModTime(info.ModTime())
 			entryWriter, createErr := zw.CreateHeader(header)
 			if createErr == nil { _, createErr = io.Copy(entryWriter, f) }
 			closeErr := f.Close()
 			if createErr != nil || closeErr != nil {
-				log.Printf("archive download %s: copy=%v close=%v", item.path, createErr, closeErr)
-				_ = zw.Close(); return
+				log.Printf("archive download %s/%s: copy=%v close=%v", dayDir, item.name, createErr, closeErr)
+				_ = zw.Close()
+				return
 			}
 		}
 		if err := zw.Close(); err != nil { log.Printf("archive ZIP finalize: %v", err) }
 		return
 	}
 
-	dir := filepath.Join(root, date)
-	entries, err := os.ReadDir(dir)
+	entries, err := s.readArchiveDirectory(dayDir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, syscall.ENOENT) {
 			jsonResponse(w, map[string]any{"storage_mounted": true, "date": date, "items": []any{}})
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-
 	items := make([]map[string]any, 0, len(entries))
+	segmentSeconds := s.cfg.SegmentSeconds
+	if segmentSeconds <= 0 { segmentSeconds = 300 }
 	for _, entry := range entries {
-		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
+		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".mp4" { continue }
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() { continue }
 		clock := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
 		startedAt, parseErr := time.ParseInLocation("2006-01-02 15-04-05.000", date+" "+clock, time.Local)
 		if parseErr != nil { startedAt = info.ModTime() }
-		started := startedAt.Format(time.RFC3339)
 		relPath := filepath.Join(date, entry.Name())
 		items = append(items, map[string]any{
-			"name":    entry.Name(),
-			"file":    relPath,
-			"url":     "/api/cameras/" + url.PathEscape(id) + "/archive?file=" + url.QueryEscape(relPath),
-			"size":    info.Size(),
-			"started": started,
+			"name": entry.Name(), "file": relPath,
+			"url": "/api/cameras/" + url.PathEscape(id) + "/archive?file=" + url.QueryEscape(relPath),
+			"size": info.Size(), "started": startedAt.Format(time.RFC3339),
+			"duration_seconds": segmentSeconds,
 		})
 	}
 	slices.SortFunc(items, func(a, b map[string]any) int {
-		return strings.Compare(fmt.Sprint(b["name"]), fmt.Sprint(a["name"]))
+		return strings.Compare(fmt.Sprint(a["started"]), fmt.Sprint(b["started"]))
 	})
 	jsonResponse(w, map[string]any{"storage_mounted": true, "date": date, "items": items})
 }
